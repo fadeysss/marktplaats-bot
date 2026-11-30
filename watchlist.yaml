@@ -1,0 +1,297 @@
+# The bot re-reads this file every round, so edits apply without a restart.
+# New items get their own price snapshot automatically on the next round.
+# Use /movers in Telegram after a few weeks to see what actually sells fast, and prune this list.
+#
+# Fields:
+#   name        unique name, also used in Telegram commands (/pause Sym Fiddle)
+#   type        scooter | monitor | electronics   (decides rules, extraction, AI prompt, offer text)
+#   query       what is typed into the Marktplaats search box
+#   match       title must contain at least one of these (case-insensitive)
+#   exclude     skip if the title contains any of these (accessories, other versions)
+#   min_price   ignore listings below this (parts, accessories, joke prices)
+#   max_price   never alert above this
+#   radius_km   optional, overrides config.yaml
+#   min_profit  optional euro floor, overrides config.yaml type default
+#   enabled     false = paused, price history is kept
+#   specs       monitors only: size (inch list), resolution (1080p/1440p/uw1440/4k), min_hz
+#   category    Marktplaats category (last part of the listing URL) the listing must be in;
+#               "scooters-*" = anything starting with "scooters-". Filters out parts, games, accessories.
+#   max_value   never value it above this (e.g. below the new price in shops)
+#   require     regular expression the title must match, e.g. "32\\s*gb|2\\s*x\\s*16" for 32GB RAM kits
+
+# ---------- Scooters (50cc) ----------
+- name: Sym Fiddle
+  type: scooter
+  query: "sym fiddle"
+  match: ["fiddle"]
+  exclude: ["125", "150cc", "200cc"]
+  category: ["scooters-*", "snorfietsen-en-snorscooters"]
+  min_price: 150
+  max_price: 1000
+  enabled: true
+
+- name: Sym Mio
+  type: scooter
+  query: "sym mio"
+  match: ["mio"]
+  exclude: ["125", "150cc", "200cc"]
+  category: ["scooters-*", "snorfietsen-en-snorscooters"]
+  min_price: 150
+  max_price: 1000
+  enabled: true
+
+- name: Sym Jet 4
+  type: scooter
+  query: "sym jet 4"
+  match: ["jet 4", "jet4", "jet-4"]
+  exclude: ["125", "150cc", "200cc"]
+  category: ["scooters-*", "snorfietsen-en-snorscooters"]
+  min_price: 150
+  max_price: 1000
+  enabled: true
+
+- name: Piaggio Zip
+  type: scooter
+  query: "piaggio zip"
+  match: ["zip"]
+  exclude: ["125", "172", "150cc"]
+  category: ["scooters-*", "snorfietsen-en-snorscooters"]
+  min_price: 150
+  max_price: 1000
+  enabled: true
+
+- name: Vespa Primavera
+  type: scooter
+  query: "vespa primavera"
+  match: ["primavera"]
+  exclude: ["125", "150cc", "200cc"]
+  category: ["scooters-*", "snorfietsen-en-snorscooters"]
+  min_price: 300
+  max_price: 1000
+  enabled: true
+
+- name: Kymco Agility
+  type: scooter
+  query: "kymco agility"
+  match: ["agility"]
+  exclude: ["125", "150cc", "200cc"]
+  category: ["scooters-*", "snorfietsen-en-snorscooters"]
+  min_price: 150
+  max_price: 1000
+  enabled: true
+
+- name: Peugeot Kisbee
+  type: scooter
+  query: "peugeot kisbee"
+  match: ["kisbee"]
+  exclude: ["125", "150cc", "200cc"]
+  category: ["scooters-*", "snorfietsen-en-snorscooters"]
+  min_price: 150
+  max_price: 1000
+  enabled: true
+
+# ---------- Scooters (125cc) ----------
+# separate items: 125cc sells for more than 50cc, and needs an A1/A2/A licence to ride
+- name: Vespa Primavera 125
+  type: scooter
+  query: "vespa primavera 125"
+  match: ["primavera"]
+  require: "125"
+  min_price: 500
+  max_price: 1000
+  enabled: true
+
+- name: Honda PCX 125
+  type: scooter
+  query: "honda pcx 125"
+  match: ["pcx"]
+  min_price: 400
+  max_price: 1000
+  enabled: true
+
+- name: Yamaha NMAX 125
+  type: scooter
+  query: "yamaha nmax 125"
+  match: ["nmax", "n-max"]
+  min_price: 400
+  max_price: 1000
+  enabled: true
+
+- name: Kymco Agility 125
+  type: scooter
+  query: "kymco agility 125"
+  match: ["agility"]
+  require: "125"
+  min_price: 300
+  max_price: 1000
+  enabled: true
+
+# ---------- Monitors (the spec groups gamers and students buy most) ----------
+- name: Monitor 24 1080p 144Hz+
+  type: monitor
+  query: "monitor 24 inch 144hz"
+  match: ["monitor", "scherm", "beeldscherm"]
+  category: ["monitoren"]
+  specs: {size: [23.8, 24, 24.5, 25], resolution: "1080p", min_hz: 144}
+  min_price: 40
+  max_price: 1000
+  enabled: true
+
+- name: Monitor 27 1440p 144Hz+
+  type: monitor
+  query: "monitor 27 inch 1440p"
+  match: ["monitor", "scherm", "beeldscherm"]
+  category: ["monitoren"]
+  specs: {size: [27], resolution: "1440p", min_hz: 144}
+  min_price: 60
+  max_price: 1000
+  enabled: true
+
+- name: Monitor 27-28 4K
+  type: monitor
+  query: "monitor 27 inch 4k"
+  match: ["monitor", "scherm", "beeldscherm"]
+  category: ["monitoren"]
+  specs: {size: [27, 28], resolution: "4k"}
+  min_price: 80
+  max_price: 1000
+  enabled: true
+
+- name: Monitor 34 ultrawide 1440p
+  type: monitor
+  query: "ultrawide monitor 34 inch"
+  match: ["monitor", "scherm", "ultrawide"]
+  category: ["monitoren"]
+  specs: {size: [34], resolution: "uw1440"}
+  min_price: 100
+  max_price: 1000
+  enabled: true
+
+# ---------- Consoles / handhelds ----------
+- name: PS5
+  type: electronics
+  query: "ps5"
+  match: ["ps5", "playstation 5"]
+  exclude: ["ps5 pro", "playstation 5 pro", "ruil"]
+  category: ["spelcomputers-sony-playstation-5"]
+  max_value: 500           # new in shops: €599-649 (Nov 2026)
+  min_price: 200
+  max_price: 1000
+  enabled: true
+
+- name: PS5 Pro
+  type: electronics
+  query: "ps5 pro"
+  match: ["ps5 pro", "playstation 5 pro"]
+  exclude: ["ruil"]
+  category: ["spelcomputers-sony-playstation-5"]
+  max_value: 850           # new: €899 but often sold out around the GTA 6 launch -> risky market
+  min_price: 400
+  max_price: 1000
+  enabled: true
+
+- name: Switch OLED
+  type: electronics
+  query: "nintendo switch oled"
+  match: ["oled"]
+  category: ["spelcomputers-nintendo-switch"]
+  exclude: ["ruil", "alleen dock", "dock only"]
+  min_price: 120
+  max_price: 1000
+  enabled: true
+
+- name: Steam Deck
+  type: electronics
+  query: "steam deck"
+  match: ["steam deck", "steamdeck"]
+  category: ["spelcomputers-overige"]
+  exclude: ["ruil", "alleen dock", "dock only"]
+  min_price: 200
+  max_price: 1000
+  enabled: true
+
+# ---------- Added 30 Nov: hold value well, carryable, testable at pickup ----------
+
+- name: Switch 2
+  type: electronics
+  query: "nintendo switch 2"
+  match: ["switch 2"]
+  exclude: ["ruil", "alleen dock", "dock only"]
+  category: ["spelcomputers-nintendo-switch-2"]
+  min_price: 250
+  max_price: 1000
+  max_value: 400           # Coolblue: new €445, "tweedekans" €430 (Nov 2026)
+  enabled: true
+
+- name: MacBook Air M1/M2
+  type: electronics
+  query: "macbook air m1"
+  match: ["macbook air"]
+  category: ["apple-macbooks"]
+  exclude: ["hoes", "sleeve", "case", "oplader", "lader", "toetsenbord", "scherm kapot", "icloud"]
+  min_price: 300
+  max_price: 1000
+  enabled: true
+
+- name: Meta Quest 3
+  type: electronics
+  query: "meta quest 3"
+  match: ["quest 3"]
+  category: ["virtual-reality"]
+  exclude: ["quest 3s", "3s", "ruil"]
+  min_price: 220
+  max_price: 1000
+  enabled: true
+
+- name: Dyson V11/V15
+  type: electronics
+  query: "dyson v11"
+  match: ["v11", "v15"]
+  category: ["stofzuigers"]
+  exclude: ["accu", "batterij", "lader", "filter", "opzetstuk", "hulpstuk", "borstel", "houder"]
+  min_price: 100
+  max_price: 1000
+  enabled: true
+
+# ---------- Added 30 Nov (2): memory crisis + retro tech trend ----------
+- name: DDR4 32GB kit
+  type: electronics
+  query: "ddr4 32gb"
+  match: ["ddr4"]
+  require: "32\\s*gb|2\\s*x\\s*16"
+  category: ["ram-geheugen"]
+  exclude: ["sodimm", "so-dimm", "laptop", "notebook", "pc ", "computer", "moederbord", "ruil"]
+  min_price: 40
+  max_price: 1000
+  enabled: true
+
+- name: DDR5 32GB kit
+  type: electronics
+  query: "ddr5 32gb"
+  match: ["ddr5"]
+  require: "32\\s*gb|2\\s*x\\s*16"
+  category: ["ram-geheugen"]
+  exclude: ["sodimm", "so-dimm", "laptop", "notebook", "pc ", "computer", "moederbord", "ruil"]
+  min_price: 60
+  max_price: 1000
+  enabled: true
+
+- name: Canon IXUS digicam
+  type: electronics
+  query: "canon ixus"
+  match: ["ixus"]
+  category: ["fotocamera-s-digitaal"]
+  exclude: ["hoesje", "tasje", "lader", "accu", "batterij", "geheugenkaart"]
+  min_price: 30
+  max_price: 1000
+  enabled: true
+
+- name: iPod Classic
+  type: electronics
+  query: "ipod classic"
+  match: ["ipod classic", "ipod video"]
+  category: ["mp3-spelers-apple-ipod"]
+  exclude: ["hoesje", "case", "dock", "lader", "kabel", "speaker"]
+  min_price: 40
+  max_price: 1000
+  enabled: true

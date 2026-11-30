@@ -1,0 +1,89 @@
+# ---- Where and how often ----
+location:
+  postcode: "1012AB"      # centre of the search radius
+  radius_km: 18
+
+polling:
+  interval_minutes: 4      # time between scan rounds (random jitter added)
+  request_delay_s: [2, 5]  # random wait between requests to Marktplaats
+  pages_per_poll: 3        # local scan; stops early once every listing in the radius is fetched
+  snapshot_max_pages: 15   # pages per item for bulk snapshot / daily rescan
+  page_size: 30
+  daily_rescan_hour: 4     # full rescan + price recompute at this hour (local time)
+
+# ---- Price estimation ----
+pricing:
+  stats_radius_km: 0       # radius for price data (snapshot + daily rescan). 0 = whole NL. Alerts stay at location.radius_km
+  seed_weight_k: 10        # how many listings the seed value is "worth"
+  min_listings: 5          # below this, a bucket falls back to the seed / wider bucket
+  trim_fraction: 0.10      # cut top and bottom 10% before taking the median
+  # prices are turned into an "expected sale price" before taking the median:
+  asking_to_sold: 0.88     # "Vraagprijs" (FIXED): sells for ~12% less
+  min_bid_to_sold: 1.05    # "Bieden vanaf" (MIN_BID): usually sells a bit above the minimum
+  min_bid_markup: 1.15     # when judging a MIN_BID listing, assume you'll pay this x the minimum
+  dealer_min_listings: 3   # a seller with this many active listings is treated as a dealer
+  scooter_year_bucket: 3   # group scooter years in windows of N years
+  # multiplier on market value by km range (upper bound km: multiplier)
+  km_multipliers:
+    5000: 1.05
+    15000: 1.00
+    30000: 0.90
+    999999999: 0.80
+  # old scooter (>= this age in years) with fewer km than this is flagged as suspicious
+  suspicious_km:
+    min_age_years: 6
+    max_km: 3000
+
+# ---- Alert thresholds (per type, can be overridden per item in watchlist.yaml) ----
+# required profit = max(min_profit, min_profit_pct * purchase price)
+types:
+  scooter:
+    min_profit: 100
+    min_profit_pct: 0.20
+    max_discount_ratio: 0.85  # price must be <= 85% of market value
+    repair_budget_damaged: 150
+    repair_budget_clean: 30
+  monitor:
+    min_profit: 30
+    min_profit_pct: 0.20
+    max_discount_ratio: 0.85
+    repair_budget_damaged: 0
+    repair_budget_clean: 0
+  electronics:
+    min_profit: 30
+    min_profit_pct: 0.20
+    max_discount_ratio: 0.85
+    repair_budget_damaged: 0
+    repair_budget_clean: 0
+
+# ---- Ollama (local AI) ----
+ai:
+  enabled: true
+  url: "http://localhost:11434"
+  model: "qwen2.5vl:7b"     # fits the 8GB of an RTX 5060 Laptop; fallback: gemma3:4b
+  max_images: 4
+  num_ctx: 8192            # context size; photos need room. Lower to 6144 if the GPU runs out of memory
+  timeout_s: 180
+  veto: true               # skip the alert when the AI says damage is not cosmetic
+
+# ---- Offer message ----
+offer:
+  your_name: "Jan"
+  offer_ratio: 0.90        # offer this fraction of the asking price
+  round_to: 10             # round offer down to nearest N euro
+
+# ---- Repairs you're OK doing yourself ----
+# matching listings aren't rejected; the amount is added to the repair budget instead.
+# remove a line to reject those listings again.
+repairs:
+  needs carburettor: 60
+
+# ---- Alerts ----
+alerts:
+  alert_existing: true     # also send full alerts for good deals that were already listed (once per item)
+  backfill_max: 20         # max full alerts for those at once; the rest come as one summary message
+
+# ---- Misc ----
+database: "deals.db"
+log_file: "logs/bot.log"
+dry_run: false             # true = print alerts to console instead of Telegram

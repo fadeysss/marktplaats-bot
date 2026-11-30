@@ -1,0 +1,15 @@
+# Optional manual starting values: EXPECTED PRIVATE SALE PRICE in euro (good condition,
+# what it actually sells for, not the asking price).
+# The bulk snapshot fills seeds automatically from Marktplaats; a value here OVERRIDES that.
+# Use it when a model has too few listings, or the snapshot looks off.
+#
+# Key format:
+#   "<item name>": <price>                     -> whole item
+#   "<item name>|<bucket>": <price>             -> specific bucket, e.g. "Sym Fiddle|2018-2020"
+#
+# Check the bucket names with:  python -m bot prices
+#
+# Examples (commented out, fill in your own after looking at Marktplaats):
+# "Sym Fiddle": 850
+# "Sym Fiddle|2018-2020": 950
+# "Monitor 27 1440p 144Hz": 170

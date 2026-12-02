@@ -177,7 +177,13 @@ def extract_monitor_specs(text: str) -> dict:
         out["size"] = float(m.group(1).replace(",", "."))
     if re.search(r"3840\s*[x×]\s*2160|\b4k\b|\buhd\b|2160p", t):
         out["resolution"] = "4k"
-    elif re.search(r"3440\s*[x×]\s*1440|\buwqhd\b|ultrawide|ultra\s*wide", t):
+    elif re.search(r"3440\s*[x×]\s*1440|\buwqhd\b", t):
+        out["resolution"] = "uw1440"
+    elif re.search(r"2560\s*[x×]\s*1080|\buw-?fhd\b", t) or (
+            re.search(r"ultra\s*-?\s*wide", t) and re.search(r"1080|full\s*hd|\bfhd\b", t)):
+        # 2560x1080 ultrawides are a cheaper class: don't value them as 3440x1440
+        out["resolution"] = "uw1080"
+    elif re.search(r"ultra\s*-?\s*wide", t):
         out["resolution"] = "uw1440"
     elif re.search(r"2560\s*[x×]\s*1440|1440p|\bw?qhd\b|\b2k\b", t):
         out["resolution"] = "1440p"

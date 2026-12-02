@@ -165,7 +165,10 @@ def check_listing(listing, item_type: str, cfg) -> dict | None:
         "format": SCHEMA,
         "stream": False,
         # 4 photos + prompt need ~5k tokens; Ollama's default context (4096) is too small
-        "options": {"temperature": 0, "num_ctx": a.get("num_ctx", 8192)},
+        # num_predict caps the answer: small models sometimes repeat a phrase until the JSON breaks
+        # (seen in the log: an 18 KB unterminated string). repeat_penalty makes that rarer.
+        "options": {"temperature": 0, "num_ctx": a.get("num_ctx", 8192),
+                    "num_predict": a.get("max_output_tokens", 1200), "repeat_penalty": 1.1},
     }
     for attempt in ("with images", "text only"):
         try:
@@ -177,7 +180,15 @@ def check_listing(listing, item_type: str, cfg) -> dict | None:
                 continue
             r.raise_for_status()
             content = r.json()["message"]["content"]
-            result = json.loads(content)
+            try:
+                result = json.loads(content)
+            except ValueError:
+                if attempt == "with images":
+                    log.warning("AI answer for %s was not valid JSON (%d chars), retrying text only",
+                                listing.id, len(content))
+                    msg.pop("images", None)
+                    continue
+                raise
             result["images_used"] = len(msg.get("images", []))
             return result
         except Exception as e:  # noqa: BLE001

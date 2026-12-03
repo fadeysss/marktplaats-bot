@@ -40,8 +40,13 @@ and sends you deals on Telegram with a ready-to-copy Dutch offer. **You send the
 | See what sells fastest | `/movers` (how quickly listings disappear, per item) |
 | Fix a wrong estimate | put a value in `seed_prices.yaml` |
 | Check a plate | `/rdw AB-123-C` |
-| Force a scan | `/scan` |
-| Settings (radius, thresholds, offer %) | `config.yaml` (restart needed) |
+| Force a scan | `/scan` (checks every item, hot and cold) |
+| See which items are polled every round | `/hot`; force one with `priority: high` (or `low`) in `watchlist.yaml` |
+| Log a purchase / costs / sale | `/bought m2471350016 120`, `/cost 1 25 fuel`, `/sold 1 260` |
+| Your real profit and ROI | `/profit` (also shows how accurate the bot's value estimates were) |
+| Settings (radius, thresholds, offer %, costs) | `config.yaml` (restart needed) |
+
+What changed in December 2026, and why: see `IMPROVEMENTS.md`.
 
 New items in the watchlist get their own snapshot automatically on the next round.
 
@@ -53,11 +58,13 @@ New items in the watchlist get their own snapshot automatically on the next roun
    - Monitors: no stripes, dead pixels, cracks; size, resolution and Hz must match
    - Electronics (consoles etc.): no defects, locks, box-only or replica listings; `exclude` words in the title are skipped
 3. Value = blended asking price × `asking_to_sold` × km multiplier (scooters)
-4. Profit = value − price − repair budget. It must be ≥ max(`min_profit`, `min_profit_pct` × price) (default: 20% of what you pay, at least €100 for scooters and €30 for the rest), and the price ≤ `max_discount_ratio` × value.
+4. Net profit = value − price − repair budget − costs (round-trip travel, scooter ownership transfer, resale fees; see `costs:` in `config.yaml`). It must be ≥ max(`min_profit`, `min_profit_pct` × price) (default: 20% of what you pay, at least €100 for scooters and €30 for the rest), and the price ≤ `max_discount_ratio` × value.
 5. The full description is fetched and the rules checked again
-6. AI check: it vetoes if damage isn't cosmetic or the photos don't match the title. It also reads km and plate when it can.
-7. If a plate is known: automatic RDW check (make/model/year)
-8. Telegram alert with photos, numbers, AI notes and an offer draft. A price drop on a skipped listing triggers a re-check.
+6. ⚡ Fast ping (price, value, profit, walk-away price, link) goes out right away, because the AI step takes 20-90 s
+7. AI check: it vetoes if damage isn't cosmetic or the photos don't match the title. It also reads km and plate when it can.
+   If it vetoes after a fast ping, a "❌ Skip" follow-up is sent.
+8. If a plate is known: automatic RDW check (make/model/year)
+9. Telegram alert with photos, numbers, walk-away price, relist price, sell speed, AI notes and an offer draft (GREAT deals: offer the asking price). A price drop on a skipped listing triggers a re-check.
 
 ## Price estimates
 

@@ -183,6 +183,58 @@ def evaluate_deal(listing, item, ex, val: Valuation, cfg) -> Deal:
                 costs, max_pay)
 
 
+def export_valuation(db, item, cfg) -> tuple[Valuation, dict] | None:
+    """Value of the item when sold on eBay (bot/ebay.py), net of eBay fees and your shipping cost.
+    None if there's no recent eBay price for it."""
+    from datetime import datetime, timedelta
+
+    from .ebay import enabled_for, net_sale
+    if not enabled_for(item, cfg):
+        return None
+    row = db.get_export(item.name)
+    if row is None or row["median"] is None or not row["fetched_at"]:
+        return None
+    max_age = float((cfg.get("export") or {}).get("max_age_hours", 72))
+    if datetime.fromisoformat(row["fetched_at"]) < datetime.now() - timedelta(hours=max_age):
+        return None  # too old to bet on
+    sale = net_sale(float(row["median"]), cfg)
+    sale.update(market=row["marketplace"], median=float(row["median"]), n=row["n"])
+    site = {"EBAY_DE": "eBay.de", "EBAY_NL": "eBay.nl", "EBAY_BE": "eBay.be", "EBAY_FR": "eBay.fr",
+            "EBAY_GB": "eBay.co.uk"}.get(row["marketplace"], row["marketplace"])
+    sale["site"] = site
+    basis = f"{site}: n={row['n']}, median asking €{row['median']:.0f} incl. shipping"
+    return Valuation(sale["sold"], sale["net"], basis), sale
+
+
+def evaluate_export_deal(listing, item, ex, val: Valuation, cfg) -> Deal:
+    """Same deal rules, but the value is the eBay net (fees and shipping already taken off),
+    so the local resale fee doesn't apply; pick-up travel still does."""
+    c = dict(cfg.get("costs") or {})
+    c["sell_fee_pct"] = 0.0
+    return evaluate_deal(listing, item, ex, val, {**cfg, "costs": c})
+
+
+def best_deal(db, listing, item, ex, cfg):
+    """Value the listing on Marktplaats and (if set up) on eBay; return the channel that pays most.
+
+    -> (val, deal, export) where export is None for Marktplaats, or the eBay breakdown plus
+       'local_profit' (what Marktplaats resale would have made, for comparison). val is None if
+       neither market has a price yet."""
+    local_val = value_listing(db, item, ex, cfg)
+    local = evaluate_deal(listing, item, ex, local_val, cfg) if local_val else None
+    exp = export_valuation(db, item, cfg)
+    if exp is None:
+        return local_val, local, None
+    ev, sale = exp
+    remote = evaluate_export_deal(listing, item, ex, ev, cfg)
+    min_gain = float((cfg.get("export") or {}).get("min_extra_profit", 25))
+    # eBay is more work (photos, packing, a buyer far away): only pick it when it clearly pays more
+    if local is None or (remote.ok and remote.profit >= local.profit + min_gain):
+        sale["local_profit"] = round(local.profit) if local else None
+        return ev, remote, sale
+    return local_val, local, None
+
+
 def relist_price(value: float, cfg) -> int:
     """Asking price to put on your own listing so it sells for about `value` after haggling."""
     ratio = cfg["pricing"].get("asking_to_sold", 0.88) or 1.0

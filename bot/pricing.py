@@ -32,8 +32,10 @@ def price_factors(cfg) -> dict[str, float]:
     return {"FIXED": p.get("asking_to_sold", 0.88), "MIN_BID": p.get("min_bid_to_sold", 1.0)}
 
 
-def _stats(db, item_name: str, bucket: str | None, trim: float, factors, dealers) -> tuple[float | None, int]:
-    rows = db.clean_prices(item_name, bucket, factors=factors, exclude_sellers=dealers)
+def _stats(db, item_name: str, bucket: str | None, trim: float, factors, dealers,
+           window_days: float = 0, stale_days: float = 0) -> tuple[float | None, int]:
+    rows = db.clean_prices(item_name, bucket, factors=factors, exclude_sellers=dealers,
+                           window_days=window_days, stale_days=stale_days)
     values = []
     for price, gone_fast in rows:
         values.append(price)
@@ -51,7 +53,8 @@ def recompute_item(db, item, cfg, manual_seeds: dict[str, float], set_seed_from_
     dealers = db.dealer_sellers(p.get("dealer_min_listings", 3))
     buckets = set(db.buckets(item.name)) | {"all"}
     for b in sorted(buckets):
-        med, n = _stats(db, item.name, None if b == "all" else b, trim, factors, dealers)
+        med, n = _stats(db, item.name, None if b == "all" else b, trim, factors, dealers,
+                        p.get("stats_window_days", 0), p.get("stale_days", 0))
         key = item.name if b == "all" else f"{item.name}|{b}"
         existing = db.get_price(item.name, b)
         seed, source = None, None
@@ -131,11 +134,27 @@ class Deal:
     price: float               # what you'd likely pay
     market_value: float
     repair: float
-    profit: float
+    profit: float              # net: value - price - repair - costs
     ratio: float               # price / market value
     ok: bool
     why_not: str = ""
     min_profit: float = 0
+    costs: float = 0           # travel to pick it up + fixed costs (transfer fee, selling fee ...)
+    max_pay: float = 0         # walk-away price: the most you can pay and still hit the profit target
+
+
+def deal_costs(listing, item, value: float, cfg) -> float:
+    """Money a flip costs besides the purchase and repairs.
+
+    travel: round trip to the seller (distance is known for every listing);
+    fixed: per item type, e.g. the ownership transfer of a scooter;
+    sell_fee_pct: share of the sale price lost when reselling (promotion, shipping, payment fees)."""
+    c = cfg.get("costs") or {}
+    km = (listing.distance_m or 0) / 1000 * 2
+    travel = km * float(c.get("travel_per_km", 0))
+    fixed = float((c.get("fixed") or {}).get(item.type, 0))
+    fee = value * float(c.get("sell_fee_pct", 0))
+    return round(travel + fixed + fee, 2)
 
 
 def evaluate_deal(listing, item, ex, val: Valuation, cfg) -> Deal:
@@ -145,27 +164,41 @@ def evaluate_deal(listing, item, ex, val: Valuation, cfg) -> Deal:
         pay = listing.price * cfg["pricing"].get("min_bid_markup", 1.0)
     repair = t.get("repair_budget_damaged", 0) if ex.get("damaged") else t.get("repair_budget_clean", 0)
     repair += ex.get("extra_repair", 0)
-    profit = val.market_value - pay - repair
+    costs = deal_costs(listing, item, val.market_value, cfg)
+    profit = val.market_value - pay - repair - costs
     ratio = pay / val.market_value if val.market_value else 9.9
     floor = item.min_profit if item.min_profit is not None else t.get("min_profit", 0)
-    min_profit = max(floor, t.get("min_profit_pct", 0) * pay)
+    pct = t.get("min_profit_pct", 0)
+    min_profit = max(floor, pct * pay)
     max_ratio = t.get("max_discount_ratio", 1.0)
+    # walk-away price: the highest price where profit >= max(floor, pct * price) and ratio still passes
+    net = val.market_value - repair - costs
+    max_pay = max(0.0, min(net - floor, net / (1 + pct), max_ratio * val.market_value))
     why = []
     if profit < min_profit:
         why.append(f"profit €{profit:.0f} < €{min_profit:.0f}")
     if ratio > max_ratio:
         why.append(f"price is {ratio:.0%} of value (> {max_ratio:.0%})")
-    return Deal(pay, val.market_value, repair, profit, ratio, not why, "; ".join(why), min_profit)
+    return Deal(pay, val.market_value, repair, profit, ratio, not why, "; ".join(why), min_profit,
+                costs, max_pay)
+
+
+def relist_price(value: float, cfg) -> int:
+    """Asking price to put on your own listing so it sells for about `value` after haggling."""
+    ratio = cfg["pricing"].get("asking_to_sold", 0.88) or 1.0
+    return int(round(value / ratio / 5) * 5)
 
 
 TIERS = {"great": "🟢🟢🟢 GREAT DEAL", "good": "🟡 GOOD DEAL", "ok": "⚪ OK DEAL"}
 
 
-def deal_tier(deal: Deal, val, notes: list[str], ai_result: dict | None, dealer: bool) -> str:
-    """great / good / ok, from margin size and how much could go wrong."""
+def deal_tier(deal: Deal, val, notes: list[str], ai_result: dict | None, dealer: bool,
+              slow: bool = False) -> str:
+    """great / good / ok, from margin size and how much could go wrong.
+    slow = this item usually takes long to sell: your money is stuck, so it can't be 'great'."""
     score = deal.profit / max(deal.min_profit, 1)
     risky = bool(
-        val.km_flag or dealer
+        val.km_flag or dealer or slow
         or (ai_result and (ai_result.get("red_flags") or ai_result.get("condition", 3) < 3))
         or any("ask for a video" in n or "tuned" in n or "untested" in n for n in notes)
     )

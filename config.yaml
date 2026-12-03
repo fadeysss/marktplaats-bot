@@ -10,6 +10,15 @@ polling:
   snapshot_max_pages: 15   # pages per item for bulk snapshot / daily rescan
   page_size: 30
   daily_rescan_hour: 4     # full rescan + price recompute at this hour (local time)
+  # Hot items (a fresh listing was a deal in the last `hot_alert_days`, or many new local listings, or
+  # priority: high in watchlist.yaml) are scanned every round; the rest every `cold_every` rounds.
+  # Fewer requests per round = shorter rounds = faster alerts on the items that matter. /hot shows the split.
+  cold_every: 3
+  hot_alert_days: 14
+  hot_new_per_day: 2       # ...or at least this many genuinely new listings per day inside your radius
+  # Few listings are posted at night: poll slower then (hours are [from, to), local time).
+  quiet_hours: [1, 7]
+  quiet_interval_minutes: 12
 
 # ---- Price estimation ----
 pricing:
@@ -22,6 +31,10 @@ pricing:
   min_bid_to_sold: 1.05    # "Bieden vanaf" (MIN_BID): usually sells a bit above the minimum
   min_bid_markup: 1.15     # when judging a MIN_BID listing, assume you'll pay this x the minimum
   dealer_min_listings: 3   # a seller with this many active listings is treated as a dealer
+  stats_window_days: 90    # only use listings seen in the last N days (prices drift). 0 = all history
+  stale_days: 45           # ignore listings still unsold after N days: nobody pays that price. 0 = keep
+  slow_sell_hours: 168     # items whose median time-to-sell is above this can't be a GREAT deal
+  liquidity_min_gone: 8    # ...once at least this many sold listings were seen
   scooter_year_bucket: 3   # group scooter years in windows of N years
   # multiplier on market value by km range (upper bound km: multiplier)
   km_multipliers:
@@ -56,6 +69,15 @@ types:
     repair_budget_damaged: 0
     repair_budget_clean: 0
 
+# ---- Costs of a flip (subtracted from the profit, so alerts show NET profit) ----
+costs:
+  travel_per_km: 0.15      # per km driven; the round trip to the seller is counted (2 x distance)
+  sell_fee_pct: 0.0        # share of the sale price lost on resale (paid promotion, shipping, fees)
+  fixed:                   # per item type, per flip
+    scooter: 13            # RDW ownership transfer (overschrijving) at the post office / RDW counter
+    monitor: 0
+    electronics: 0
+
 # ---- Ollama (local AI) ----
 ai:
   enabled: true
@@ -64,6 +86,7 @@ ai:
   max_images: 4
   num_ctx: 8192            # context size; photos need room. Lower to 6144 if the GPU runs out of memory
   timeout_s: 180
+  max_output_tokens: 1200  # caps the answer; stops runaway output that breaks the JSON
   veto: true               # skip the alert when the AI says damage is not cosmetic
 
 # ---- Offer message ----
@@ -71,6 +94,9 @@ offer:
   your_name: "Jan"
   offer_ratio: 0.90        # offer this fraction of the asking price
   round_to: 10             # round offer down to nearest N euro
+  # on these tiers the draft offers the full asking price: haggling over a clearly underpriced
+  # item usually loses it to the next buyer. Remove "great" to always haggle.
+  full_price_tiers: ["great"]
 
 # ---- Repairs you're OK doing yourself ----
 # matching listings aren't rejected; the amount is added to the repair budget instead.
@@ -82,6 +108,7 @@ repairs:
 alerts:
   alert_existing: true     # also send full alerts for good deals that were already listed (once per item)
   backfill_max: 20         # max full alerts for those at once; the rest come as one summary message
+  fast_ping: true          # send a short alert (price, value, link) before the AI check; full alert follows
 
 # ---- Misc ----
 database: "deals.db"

@@ -10,13 +10,27 @@ def offer_price(asking: float, cfg) -> int:
     return int(math.floor(asking * o.get("offer_ratio", 0.9) / step) * step)
 
 
-def _lines(listing, item, ex: dict, cfg) -> list[tuple[str, str]]:
+def pays_asking(listing, tier: str | None, cfg) -> bool:
+    """On a clearly underpriced listing, haggling loses it to the next buyer: offer the asking price."""
+    return listing.price_type != "MIN_BID" and tier in (cfg["offer"].get("full_price_tiers") or [])
+
+
+def _lines(listing, item, ex: dict, cfg, tier: str | None = None,
+           max_pay: float | None = None) -> list[tuple[str, str]]:
     """(Dutch, English) pairs, so the translation always matches the message exactly."""
     name = cfg["offer"].get("your_name", "")
-    # "Bieden vanaf": bidding below the minimum isn't possible, so offer the minimum
-    price = int(listing.price) if listing.price_type == "MIN_BID" else offer_price(listing.price, cfg)
-    pickup = (f"Zou je €{price} accepteren? Ik kan vandaag nog ophalen en contant betalen.",
-              f"Would you accept €{price}? I can pick it up today and pay cash.")
+    if pays_asking(listing, tier, cfg):
+        price = int(listing.price)
+        pickup = (f"Ik neem hem graag voor de vraagprijs (€{price}). Ik kan vandaag nog ophalen en contant betalen.",
+                  f"I'd like to take it for the asking price (€{price}). I can pick it up today and pay cash.")
+    else:
+        # "Bieden vanaf": bidding below the minimum isn't possible, so offer the minimum
+        price = int(listing.price) if listing.price_type == "MIN_BID" else offer_price(listing.price, cfg)
+        if max_pay and listing.price_type != "MIN_BID":
+            step = cfg["offer"].get("round_to", 10)
+            price = min(price, int(math.floor(max_pay / step) * step)) or price
+        pickup = (f"Zou je €{price} accepteren? Ik kan vandaag nog ophalen en contant betalen.",
+                  f"Would you accept €{price}? I can pick it up today and pay cash.")
     if item.type == "scooter":
         lines = [
             (f"Hoi! Ik heb interesse in je {item.name}.", f"Hi! I'm interested in your {item.name}."),
@@ -46,9 +60,9 @@ def _lines(listing, item, ex: dict, cfg) -> list[tuple[str, str]]:
     return lines
 
 
-def draft(listing, item, ex: dict, cfg) -> str:
-    return "\n".join(nl for nl, _ in _lines(listing, item, ex, cfg))
+def draft(listing, item, ex: dict, cfg, tier: str | None = None, max_pay: float | None = None) -> str:
+    return "\n".join(nl for nl, _ in _lines(listing, item, ex, cfg, tier, max_pay))
 
 
-def draft_en(listing, item, ex: dict, cfg) -> str:
-    return "\n".join(en for _, en in _lines(listing, item, ex, cfg))
+def draft_en(listing, item, ex: dict, cfg, tier: str | None = None, max_pay: float | None = None) -> str:
+    return "\n".join(en for _, en in _lines(listing, item, ex, cfg, tier, max_pay))

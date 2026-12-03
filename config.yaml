@@ -111,6 +111,26 @@ alerts:
   fast_ping: true          # send a short alert (price, value, link) before the AI check; full alert follows
 
 # ---- Misc ----
+# Second market: what the same item sells for on eBay (bot/ebay.py). When buying here and selling
+# there clearly pays more than Marktplaats resale, the alert says so (🇩🇪 EXPORT). /gaps compares both.
+# Needs free API keys: EBAY_CLIENT_ID and EBAY_CLIENT_SECRET in .env (see README). Without them it stays off.
+export:
+  enabled: true
+  marketplace: EBAY_DE     # EBAY_DE has ~10x the buyers of eBay.nl; also: EBAY_NL, EBAY_BE, EBAY_FR
+  item_country: DE         # only compare with listings located in this country
+  types: [electronics]     # item types priced on eBay. Scooters can't be shipped; monitors are fragile.
+                           # Per item: `export: true/false` and `export_query:` in watchlist.yaml
+  refresh_hours: 12        # re-fetch an item's eBay prices after this long
+  refresh_per_round: 2     # at most this many eBay searches per round (eBay allows 5,000 a day)
+  max_age_hours: 72        # ignore eBay data older than this
+  min_listings: 8          # fewer matching eBay listings than this = no export price
+  asking_to_sold: 0.85     # active eBay listings sell for about this share of the asking price
+  fee_pct: 0.13            # eBay final-value fee on the sale. CHECK your account: private sellers in
+                           # some countries pay 0% (then set 0), business sellers ~11-13%
+  fee_fixed: 0.35          # per order
+  shipping_cost: 15        # your real cost to ship one parcel NL -> DE incl. packing (PostNL/DHL)
+  min_extra_profit: 25     # pick eBay only if it beats Marktplaats resale by at least this much
+
 database: "deals.db"
 log_file: "logs/bot.log"
 dry_run: false             # true = print alerts to console instead of Telegram

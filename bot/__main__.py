@@ -5,6 +5,7 @@
     python -m bot prices [name]       show price estimates
     python -m bot movers              which items sell fastest
     python -m bot deals               every deal online near you right now
+    python -m bot gaps [refresh]      Marktplaats vs eBay.de per item ("refresh" fetches eBay prices now)
     python -m bot resend              forget which items were back-filled: next start re-sends all deals
     python -m bot probe "query"       dump a raw Marktplaats response to probe.json and show parsing
     python -m bot test-telegram       send a test message
@@ -111,6 +112,13 @@ def main(argv=None):
         print(_strip_html(bot.deals_text()))
     elif cmd == "movers":
         print(_strip_html(bot.movers_text()))
+    elif cmd == "gaps":
+        if args and args[0] == "refresh":
+            if not bot.export_client().configured:
+                print("No eBay keys: add EBAY_CLIENT_ID and EBAY_CLIENT_SECRET to .env (see README)")
+            else:
+                print(f"Refreshed {bot.refresh_export_prices(force=True, limit=99)} item(s) from eBay")
+        print(_strip_html(bot.gaps_text()))
     elif cmd == "prices":
         print(_strip_html(bot.prices_text(" ".join(args) or None)))
     elif cmd == "test-ai":

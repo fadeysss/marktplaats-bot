@@ -10,7 +10,7 @@ import zlib
 from datetime import datetime, timedelta
 from statistics import mean
 
-from . import ai, offer, pricing, rdw
+from . import ai, ebay, offer, pricing, rdw
 from .config import load_seed_prices, load_watchlist, path
 from .db import DB, now
 from .extract import extract_all
@@ -36,8 +36,10 @@ def _iso(value: str) -> str | None:
 
 
 class Bot:
-    def __init__(self, cfg: dict, client: Client | None = None, tg: Telegram | None = None):
+    def __init__(self, cfg: dict, client: Client | None = None, tg: Telegram | None = None,
+                 ebay_client=None):
         self.cfg = cfg
+        self._ebay = ebay_client
         self.db = DB(str(path(cfg.get("database", "deals.db"))))
         self.client = client or Client(cfg)
         self.tg = tg or Telegram(cfg)
@@ -165,10 +167,9 @@ class Bot:
         if reasons:
             return {"status": "skipped:" + "; ".join(reasons)}
 
-        val = pricing.value_listing(self.db, item, ex, self.cfg)
+        val, deal, export = pricing.best_deal(self.db, listing, item, ex, self.cfg)
         if val is None:
             return {"status": "skipped:no price estimate yet"}
-        deal = pricing.evaluate_deal(listing, item, ex, val, self.cfg)
         if not deal.ok:
             return {"status": "skipped:" + deal.why_not}
 
@@ -180,8 +181,9 @@ class Bot:
             reasons, notes = alert_checks(listing, item, ex)
             if reasons:
                 return {"status": "skipped:" + "; ".join(reasons)}
-            val = pricing.value_listing(self.db, item, ex, self.cfg) or val
-            deal = pricing.evaluate_deal(listing, item, ex, val, self.cfg)
+            nv, nd, ne = pricing.best_deal(self.db, listing, item, ex, self.cfg)
+            if nv is not None:
+                val, deal, export = nv, nd, ne
             if not deal.ok:
                 return {"status": "skipped:" + deal.why_not}
 
@@ -190,7 +192,7 @@ class Bot:
         use_ai = self.ai_ok and self.cfg["ai"].get("enabled", True)
         pinged = False
         if use_ai and self.cfg.get("alerts", {}).get("fast_ping", True):
-            pinged = self.send_fast_ping(listing, item, deal, price_drop)
+            pinged = self.send_fast_ping(listing, item, deal, price_drop, export)
 
         def veto(status: dict) -> dict:
             if pinged:
@@ -207,8 +209,9 @@ class Bot:
                 if not ex.get("km") and result.get("km_seen"):
                     ex["km"] = int(result["km_seen"])
                     notes.append("km read by AI")
-                    val = pricing.value_listing(self.db, item, ex, self.cfg) or val
-                    deal = pricing.evaluate_deal(listing, item, ex, val, self.cfg)
+                    nv, nd, ne = pricing.best_deal(self.db, listing, item, ex, self.cfg)
+                    if nv is not None:
+                        val, deal, export = nv, nd, ne
                 if not ex.get("plate") and result.get("plate_seen"):
                     ex["plate"] = result["plate_seen"].upper()
                 if self.cfg["ai"].get("veto", True):
@@ -226,17 +229,18 @@ class Bot:
         if item.type == "scooter" and ex.get("plate"):
             rdw_txt = self.rdw_check(ex["plate"], item)
 
-        self.send_alert(listing, item, ex, val, deal, notes, result, rdw_txt, price_drop)
+        self.send_alert(listing, item, ex, val, deal, notes, result, rdw_txt, price_drop, export)
         return {"status": "alerted", "ai": result}
 
-    def send_fast_ping(self, listing, item, deal, price_drop: bool = False) -> bool:
+    def send_fast_ping(self, listing, item, deal, price_drop: bool = False, export: dict | None = None) -> bool:
         """Price, value, profit and link, sent before the slow AI check."""
         try:
             self.tg.send(
                 f"⚡ <b>Possible deal</b>{' 📉' if price_drop else ''}: {esc(listing.title)}\n"
                 f"€{deal.price:.0f} → value ≈ €{deal.market_value:.0f} · profit ≈ <b>€{deal.profit:.0f}</b>"
                 f" · max €{deal.max_pay:.0f}\n"
-                f"{esc(listing.city)}"
+                + (f"🇩🇪 resell on {export['site']}\n" if export else "")
+                + f"{esc(listing.city)}"
                 + (f" · {listing.distance_m / 1000:.1f} km" if listing.distance_m else "")
                 + "\n<i>Checking photos with AI, full alert follows…</i>",
                 buttons=[("Open listing", listing.url)] if listing.url else None)
@@ -260,7 +264,7 @@ class Bot:
         return (f"RDW {plate}: {row.get('merk', '?')} {row.get('handelsbenaming', '')}, {year}, "
                 f"{speed} km/h, insured: {row.get('wam_verzekerd', '?')}{flag}")
 
-    def send_alert(self, listing, item, ex, val, deal, notes, result, rdw_txt, price_drop):
+    def send_alert(self, listing, item, ex, val, deal, notes, result, rdw_txt, price_drop, export=None):
         slow = self.is_slow(item)
         tier = pricing.deal_tier(deal, val, notes, result, bool(ex.get("dealer")), slow=slow)
         draft = offer.draft(listing, item, ex, self.cfg, tier, deal.max_pay)
@@ -277,13 +281,24 @@ class Bot:
             "",
             (f"Price: <b>bieden vanaf €{listing.price:.0f}</b> (assuming you pay ≈ €{deal.price:.0f})"
              if listing.price_type == "MIN_BID" else f"Price: <b>€{deal.price:.0f}</b>")
-            + f"  →  value ≈ €{deal.market_value:.0f}",
+            + f"  →  value ≈ €{deal.market_value:.0f}" + (" (eBay net)" if export else ""),
             f"Repair budget: €{deal.repair:.0f}"
             + (f"  ·  costs €{deal.costs:.0f}" if deal.costs else "")
             + f"  ·  net profit ≈ <b>€{deal.profit:.0f}</b> ({deal.ratio:.0%} of value)",
-            f"🛑 Walk-away price: <b>€{deal.max_pay:.0f}</b>  ·  relist at ≈ €{pricing.relist_price(deal.market_value, self.cfg)}",
+            f"🛑 Walk-away price: <b>€{deal.max_pay:.0f}</b>"
+            + (f"  ·  relist at ≈ €{pricing.relist_price(deal.market_value, self.cfg)}" if not export else ""),
             f"<i>Estimate from {esc(val.basis)}</i>",
         ]
+        if export:
+            lines[0] += "  🇩🇪 EXPORT"
+            local = (f"Marktplaats resale would make ≈ €{export['local_profit']}"
+                     if export.get("local_profit") is not None else "no Marktplaats price yet")
+            lines[5:5] = [
+                f"🇩🇪 <b>Sell on {export['site']}</b>: list at ≈ €{export['median']:.0f} incl. shipping, "
+                f"expect ≈ €{export['sold']:.0f}",
+                f"   − eBay fees €{export['fee']:.0f} − shipping €{export['shipping']:.0f} = "
+                f"<b>€{export['net']:.0f}</b> to you  ({local})",
+            ]
         liq = self.liquidity(item)
         if liq["gone"] >= 3 and liq["median_hours"] is not None:
             hrs = liq["median_hours"]
@@ -332,7 +347,8 @@ class Bot:
         self.db.set_deal(item.name, listing.id, {
             "tier": tier, "profit": round(deal.profit), "value": round(deal.market_value),
             "pay": round(deal.price), "ratio": round(deal.ratio, 2),
-            "max_pay": round(deal.max_pay), "costs": round(deal.costs)})
+            "max_pay": round(deal.max_pay), "costs": round(deal.costs),
+            "channel": export["site"] if export else "marktplaats"})
         log.info("ALERT [%s] %s €%.0f profit≈€%.0f", tier.upper(), listing.title, deal.price, deal.profit)
 
     def current_deals(self, limit: int = 15, only_items: set[str] | None = None):
@@ -565,8 +581,79 @@ class Bot:
                 radius = it.radius_km or self.cfg["location"]["radius_km"]
                 self.db.mark_gone(it.name, started, max_distance_m=int(radius * 1000))
         self.db.set_state("last_round", now())
+        try:
+            self.refresh_export_prices()
+        except Exception as e:  # noqa: BLE001
+            log.warning("eBay refresh failed: %s", e)
         log.info("Round %d done: %d item(s) scanned, %d cold item(s) skipped, %d new listing(s) nearby, "
                  "%d alert(s)", n, len(due), skipped, self.new_this_round, sent)
+
+    # ------------------------------------------------------------------ export market (eBay)
+    def export_client(self):
+        if self._ebay is None:
+            self._ebay = ebay.EbayClient(self.cfg)
+            if (self.cfg.get("export") or {}).get("enabled") and not self._ebay.configured:
+                log.warning("export.enabled is on but EBAY_CLIENT_ID / EBAY_CLIENT_SECRET are missing in .env")
+        return self._ebay
+
+    def refresh_export_prices(self, force: bool = False, limit: int | None = None) -> int:
+        """Fetch eBay prices for items whose data is older than export.refresh_hours.
+        A few items per round, so a round never waits long on eBay."""
+        e = self.cfg.get("export") or {}
+        if not e.get("enabled"):
+            return 0
+        client = self.export_client()
+        if not client.configured:
+            return 0
+        cutoff = datetime.now() - timedelta(hours=float(e.get("refresh_hours", 12)))
+        budget = limit if limit is not None else int(e.get("refresh_per_round", 2))
+        done = 0
+        for it in self.active_items():
+            if done >= budget:
+                break
+            if not ebay.enabled_for(it, self.cfg):
+                continue
+            row = self.db.get_export(it.name)
+            if not force and row and row["fetched_at"] and datetime.fromisoformat(row["fetched_at"]) > cutoff:
+                continue
+            hi = it.max_price * 2 if it.max_price < 1e8 else 0
+            comps = client.search(it.export_query or it.query, it.min_price, hi)
+            stats = ebay.summarize(comps, it, self.cfg)
+            self.db.save_export(it.name, client.marketplace, stats)
+            done += 1
+            log.info("eBay %s: %s", it.name,
+                     f"median €{stats['median']:.0f} incl. shipping (n={stats['n']} of {len(comps)})"
+                     if stats else f"too few matching listings ({len(comps)} found)")
+        return done
+
+    def gaps_text(self) -> str:
+        """Marktplaats value vs what the same item nets on eBay: where export pays."""
+        rows = []
+        for it in self.items:
+            if not ebay.enabled_for(it, self.cfg):
+                continue
+            ex = self.db.get_export(it.name)
+            loc = self.db.get_price(it.name, "all")
+            local = float(loc["estimate"]) if loc is not None and loc["estimate"] is not None else None
+            if ex is None or ex["median"] is None:
+                rows.append((-1e9, f"⚪ {esc(it.name)}: no eBay data yet"))
+                continue
+            sale = ebay.net_sale(float(ex["median"]), self.cfg)
+            if local is None:
+                rows.append((-1e8, f"⚪ {esc(it.name)}: eBay nets €{sale['net']:.0f}, no Marktplaats price yet"))
+                continue
+            gap = sale["net"] - local
+            icon = "🟢" if gap >= float((self.cfg.get("export") or {}).get("min_extra_profit", 25)) else (
+                "🟡" if gap > 0 else "🔴")
+            rows.append((gap, f"{icon} <b>{esc(it.name)}</b>: Marktplaats €{local:.0f} · eBay nets "
+                              f"<b>€{sale['net']:.0f}</b> ({gap:+.0f}) · listed ≈ €{ex['median']:.0f}, n={ex['n']}"))
+        if not rows:
+            return ("No items are set up for eBay. Turn on <code>export.enabled</code> in config.yaml "
+                    "and add EBAY_CLIENT_ID / EBAY_CLIENT_SECRET to .env.")
+        rows.sort(key=lambda r: -r[0])
+        head = ("<b>Where eBay.de pays more</b>\n<i>eBay net = expected sale − fees − your shipping. "
+                "Gap = how much more than Marktplaats resale.</i>")
+        return head + "\n" + "\n".join(r[1] for r in rows)
 
     def items_due(self, round_no: int) -> list:
         """Hot items every round; cold items every `cold_every` rounds, spread over the rounds
@@ -718,7 +805,8 @@ class Bot:
                     "/cost FLIP# amount [note] – add repair/fuel/transfer costs\n"
                     "/sold FLIP# price – log the sale\n"
                     "/profit – real profit, ROI and how good the estimates were\n"
-                    "/hot – which items are polled every round")
+                    "/hot – which items are polled every round\n"
+                    "/gaps – which items sell for more on eBay.de than on Marktplaats")
         if cmd == "/list":
             paused = self.db.paused()
             lines = []
@@ -746,6 +834,11 @@ class Bot:
             return "Scanning now…"
         if cmd in ("/bought", "/cost", "/sold", "/profit"):
             return self.flip_command(cmd, arg)
+        if cmd == "/gaps":
+            if arg.lower() == "refresh":
+                n = self.refresh_export_prices(force=True, limit=99)
+                return f"Refreshed {n} item(s) from eBay.\n\n" + self.gaps_text()
+            return self.gaps_text()
         if cmd == "/hot":
             hot = [i.name for i in self.active_items() if self.is_hot(i)]
             cold = [i.name for i in self.active_items() if i.name not in hot]

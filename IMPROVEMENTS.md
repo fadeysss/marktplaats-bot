@@ -178,6 +178,59 @@ Data lives in a new `flips` table in `deals.db`.
 
 ---
 
+## 7. Second market: buy on Marktplaats, sell on eBay.de
+
+**What:** the bot now knows two prices per electronics item: what it resells for on Marktplaats, and
+what it nets on **eBay.de**. It gets eBay prices through eBay's official Browse API (free keys, see README).
+For each item it:
+
+1. searches eBay.de for used, fixed-price listings located in Germany (`bot/ebay.py`);
+2. drops listings that aren't the item: same `match`/`exclude` rules as on Marktplaats, plus German junk
+   words (*defekt, Bastler, Ersatzteil, Leerkarton, gesperrt, Hülle…*);
+3. takes the trimmed median of price + buyer's shipping (needs ≥ 8 matching listings);
+4. turns that into **what lands in your pocket**: × 0.85 (asking → sold), − eBay fee (13% + €0.35),
+   − your shipping cost (€15).
+
+Every alert now compares both channels. eBay wins only if it makes **at least €25 more** (`min_extra_profit`),
+because selling abroad is more work: photos, packing, a buyer you can't meet. When eBay wins, the alert shows:
+
+```
+🟢🟢🟢 GREAT DEAL  🇩🇪 EXPORT
+Price: €210  →  value ≈ €329 (eBay net)
+🇩🇪 Sell on eBay.de: list at ≈ €466 incl. shipping, expect ≈ €396
+   − eBay fees €52 − shipping €15 = €329 to you  (Marktplaats resale would make ≈ €55)
+```
+
+A listing that isn't a deal on Marktplaats can still be a deal through eBay, so you'll see **more** alerts.
+That's the point: margins the Marktplaats-only bot couldn't see.
+
+**`/gaps`** (or `python -m bot gaps`) lists every electronics item, Marktplaats value vs eBay net, sorted by the gap.
+🟢 = eBay pays ≥ €25 more, 🟡 = a bit more, 🔴 = Marktplaats is better. Use it to decide **which items to add to
+the watchlist**. An item with a big gap is worth watching even when Marktplaats margins are thin.
+
+**Why:** the bot could only profit from listings priced below the *Marktplaats* market. But the Dutch
+market for many electronics is small and cheaper than the German one. The same PS5 or Steam Deck often lists
+for €50-150 more on eBay.de. That price gap between two markets is profit the bot couldn't see before.
+
+**Caveats (read before relying on it):**
+- eBay only gives free API access to **active** listings, not sold prices. Asking prices are higher than
+  what things sell for, which is why the estimate takes 85% (`export.asking_to_sold`). Once you've sold a few
+  items on eBay, compare and tune it (`/profit` logs your real sale prices).
+- **Check `fee_pct` and `shipping_cost`.** They decide everything. eBay charges private sellers in
+  some countries no final-value fee (set `fee_pct: 0`), while business sellers pay ~11-13%. A PS5 parcel to Germany
+  costs about €13-20 with PostNL/DHL.
+- Only for things you can ship: scooters are off, and monitors are off by default (bulky, fragile).
+- eBay allows 5,000 searches a day. The bot uses about 2 per round at most and re-fetches each item every 12 h:
+  roughly 30-60 a day.
+- Without `EBAY_CLIENT_ID` / `EBAY_CLIENT_SECRET` in `.env` nothing changes.
+
+**Files:** `bot/ebay.py` (new), `bot/pricing.py` (`export_valuation`, `best_deal`), `bot/db.py`
+(`export_prices` table), `bot/watcher.py` (eBay refresh per round, export lines in alerts and fast ping, `/gaps`),
+`bot/config.py` (`export`, `export_query` per item), `bot/__main__.py` (`gaps`), `config.yaml` (`export:`),
+6 new tests (75 in total).
+
+---
+
 ## Files changed
 
 | file | change |

@@ -53,6 +53,22 @@ CREATE TABLE IF NOT EXISTS state (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- your own buys and sales (Telegram /bought, /cost, /sold): real profit instead of estimates
+CREATE TABLE IF NOT EXISTS flips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id TEXT,
+    item TEXT,
+    title TEXT,
+    url TEXT,
+    bought_price REAL NOT NULL,
+    bought_at TEXT NOT NULL,
+    est_value REAL,               -- the bot's value estimate when you bought it
+    extra_costs REAL DEFAULT 0,   -- repairs, fuel, transfer ... added with /cost
+    sold_price REAL,
+    sold_at TEXT,
+    notes TEXT
+);
 """
 
 
@@ -95,6 +111,14 @@ def _iso_date(value: str) -> str | None:
 
 def now() -> str:
     return datetime.now().isoformat(timespec="microseconds")
+
+
+def _is_fresh(row) -> bool:
+    """Posted at most a day before the bot first saw it, i.e. not an old listing found by a snapshot."""
+    if not row["posted_at"] or not row["first_seen"]:
+        return False
+    day_before = (datetime.fromisoformat(row["first_seen"][:19]) - timedelta(days=1)).date().isoformat()
+    return row["posted_at"][:10] >= day_before
 
 
 class DB:
@@ -214,21 +238,33 @@ class DB:
 
     def clean_prices(self, item: str, bucket: str | None = None,
                      factors: dict[str, float] | None = None,
-                     exclude_sellers: set[str] | None = None) -> list[tuple[float, bool]]:
+                     exclude_sellers: set[str] | None = None, window_days: float = 0,
+                     stale_days: float = 0) -> list[tuple[float, bool]]:
         """(expected sale price, gone_fast) for clean listings, optionally one bucket.
-        factors converts each price type (FIXED asking / MIN_BID) to an expected sale price."""
+        factors converts each price type (FIXED asking / MIN_BID) to an expected sale price.
+        window_days: only listings seen in the last N days (prices drift; 0 = all history).
+        stale_days: skip listings that are still online after N days: nobody buys at that
+        price, so they pull the median up (0 = keep them)."""
         factors = factors or {}
         exclude_sellers = exclude_sellers or set()
-        q = ("SELECT price_cents, price_type, seller, first_seen, gone_at FROM listings "
+        q = ("SELECT price_cents, price_type, seller, first_seen, gone_at, posted_at FROM listings "
              "WHERE item=? AND clean=1 AND price_cents IS NOT NULL")
         args: list = [item]
         if bucket is not None:
             q += " AND bucket=?"
             args.append(bucket)
+        if window_days:
+            q += " AND last_seen >= ?"
+            args.append((datetime.now() - timedelta(days=window_days)).isoformat())
+        stale_before = (datetime.now() - timedelta(days=stale_days)).date().isoformat() if stale_days else None
         out = []
         for r in self.conn.execute(q, args):
             if r["seller"] in exclude_sellers:
                 continue
+            if stale_before and not r["gone_at"]:
+                online_since = min(filter(None, [r["posted_at"], (r["first_seen"] or "")[:10]]), default=None)
+                if online_since and online_since < stale_before:
+                    continue
             fast = False
             if r["gone_at"]:
                 try:
@@ -307,6 +343,61 @@ class DB:
             "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)", (key, json.dumps(value))
         )
         self.conn.commit()
+
+    # ---------- flips (your own buys and sales) ----------
+    def find_listing(self, listing_id: str):
+        return self.conn.execute(
+            "SELECT * FROM listings WHERE id=? ORDER BY last_seen DESC LIMIT 1", (listing_id,)
+        ).fetchone()
+
+    def add_flip(self, *, listing_id, item, title, url, bought_price, est_value) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO flips (listing_id,item,title,url,bought_price,bought_at,est_value) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (listing_id, item, title, url, bought_price, now(), est_value))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def get_flip(self, flip_id: int):
+        return self.conn.execute("SELECT * FROM flips WHERE id=?", (flip_id,)).fetchone()
+
+    def add_flip_cost(self, flip_id: int, amount: float, note: str = ""):
+        self.conn.execute(
+            "UPDATE flips SET extra_costs=COALESCE(extra_costs,0)+?, "
+            "notes=TRIM(COALESCE(notes,'') || ' ' || ?) WHERE id=?", (amount, note, flip_id))
+        self.conn.commit()
+
+    def sell_flip(self, flip_id: int, price: float):
+        self.conn.execute("UPDATE flips SET sold_price=?, sold_at=? WHERE id=?", (price, now(), flip_id))
+        self.conn.commit()
+
+    def flips(self):
+        return self.conn.execute("SELECT * FROM flips ORDER BY id").fetchall()
+
+    def recent_alerts(self, item: str, days: int = 30, fresh_only: bool = False) -> list[dict]:
+        """Deals alerted for this item in the last N days (by first_seen), with their deal json.
+        fresh_only: only listings that were new when the bot saw them (not backfill of old ones)."""
+        since = (datetime.now() - timedelta(days=days)).isoformat()
+        q = "SELECT deal, first_seen, posted_at FROM listings WHERE item=? AND status='alerted' AND first_seen >= ?"
+        out = []
+        for r in self.conn.execute(q, (item, since)):
+            if fresh_only and not _is_fresh(r):
+                continue
+            out.append(json.loads(r["deal"]) if r["deal"] else {})
+        return out
+
+    def new_local_per_day(self, item: str, max_distance_m: int, days: int = 7) -> float:
+        """How many genuinely new listings appear near you per day: the chances of a deal."""
+        first = self.conn.execute("SELECT MIN(first_seen) FROM listings WHERE item=?", (item,)).fetchone()[0]
+        if not first:
+            return 0.0
+        start = max(datetime.fromisoformat(first), datetime.now() - timedelta(days=days))
+        span = max((datetime.now() - start).total_seconds() / 86400, 0.5)
+        rows = self.conn.execute(
+            "SELECT first_seen, posted_at FROM listings WHERE item=? AND first_seen >= ? "
+            "AND distance_m IS NOT NULL AND distance_m <= ?",
+            (item, start.isoformat(), max_distance_m)).fetchall()
+        return sum(1 for r in rows if _is_fresh(r)) / span
 
     def paused(self) -> set[str]:
         return set(self.get_state("paused", []))

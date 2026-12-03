@@ -1,10 +1,14 @@
 """Main loop: poll, evaluate, alert, handle Telegram commands, daily rescan."""
 from __future__ import annotations
 
+import json
 import logging
 import random
+import re
 import time
+import zlib
 from datetime import datetime, timedelta
+from statistics import mean
 
 from . import ai, offer, pricing, rdw
 from .config import load_seed_prices, load_watchlist, path
@@ -68,6 +72,65 @@ class Bot:
         ex["clean"] = is_clean_for_stats(listing, item, ex)
         return ex
 
+    @staticmethod
+    def _row_listing(r, images: bool = True) -> Listing:
+        """Rebuild a Listing from a stored database row."""
+        return Listing(id=r["id"], title=r["title"] or "", description=r["description"] or "",
+                       price_cents=r["price_cents"], price_type=r["price_type"] or "UNKNOWN",
+                       url=r["url"] or "", city=r["city"] or "", distance_m=r["distance_m"],
+                       images=json.loads(r["images"] or "[]") if images else [],
+                       attributes=json.loads(r["attributes"] or "{}"), seller=r["seller"] or "")
+
+    # ------------------------------------------------------------------ liquidity / priority
+    def liquidity(self, item) -> dict:
+        """sell_speed() for an item, cached for 30 minutes (it scans the table)."""
+        cache = self.__dict__.setdefault("_liq", {})
+        hit = cache.get(item.name)
+        if hit and time.monotonic() - hit[0] < 1800:
+            return hit[1]
+        s = self.db.sell_speed(item.name)
+        cache[item.name] = (time.monotonic(), s)
+        return s
+
+    def is_slow(self, item) -> bool:
+        """This item usually sits online for a long time: buying one ties up your money."""
+        p = self.cfg["pricing"]
+        s = self.liquidity(item)
+        return (s["gone"] >= p.get("liquidity_min_gone", 8) and s["median_hours"] is not None
+                and s["median_hours"] > p.get("slow_sell_hours", 168))
+
+    def is_hot(self, item) -> bool:
+        """Hot items are polled every round, the rest every `cold_every` rounds."""
+        if item.priority == "high":
+            return True
+        if item.priority == "low":
+            return False
+        pol = self.cfg["polling"]
+        cache = self.__dict__.setdefault("_hot", {})
+        hit = cache.get(item.name)
+        if hit and time.monotonic() - hit[0] < 1800:
+            return hit[1]
+        radius = item.radius_km or self.cfg["location"]["radius_km"]
+        hot = bool(
+            # a fresh listing (not an old one from the backfill) turned out to be a deal lately
+            self.db.recent_alerts(item.name, pol.get("hot_alert_days", 14), fresh_only=True)
+            # or many new listings appear nearby: more chances of a deal
+            or self.db.new_local_per_day(item.name, int(radius * 1000)) >= pol.get("hot_new_per_day", 2)
+        )
+        cache[item.name] = (time.monotonic(), hot)
+        return hot
+
+    def interval_minutes(self) -> float:
+        """Normal interval, or the slower one during quiet hours (few listings are posted at night)."""
+        pol = self.cfg["polling"]
+        q = pol.get("quiet_hours")
+        if q and len(q) == 2:
+            h, (a, b) = datetime.now().hour, q
+            inside = a <= h < b if a < b else (h >= a or h < b)
+            if inside:
+                return pol.get("quiet_interval_minutes", pol.get("interval_minutes", 4))
+        return pol.get("interval_minutes", 4)
+
     # ------------------------------------------------------------------ core
     def in_alert_radius(self, listing: Listing, item) -> bool:
         radius = item.radius_km or self.cfg["location"]["radius_km"]
@@ -122,9 +185,22 @@ class Bot:
             if not deal.ok:
                 return {"status": "skipped:" + deal.why_not}
 
+        # The AI check takes 20-90 s. On a cheap listing that's long enough to lose it, so a
+        # short "fast ping" goes out first and the full alert follows (or a "skip it" note).
+        use_ai = self.ai_ok and self.cfg["ai"].get("enabled", True)
+        pinged = False
+        if use_ai and self.cfg.get("alerts", {}).get("fast_ping", True):
+            pinged = self.send_fast_ping(listing, item, deal, price_drop)
+
+        def veto(status: dict) -> dict:
+            if pinged:
+                self.tg.send(f"❌ <b>Skip:</b> {esc(listing.title)}\n"
+                             f"{esc(status['status'].split(':', 1)[-1])}", silent=True)
+            return status
+
         # AI condition check
         result = None
-        if self.ai_ok and self.cfg["ai"].get("enabled", True):
+        if use_ai:
             log.info("AI check: %s", listing.title)
             result = ai.check_listing(listing, item.type, self.cfg)
             if result:
@@ -138,13 +214,13 @@ class Bot:
                 if self.cfg["ai"].get("veto", True):
                     structural = [d for d in result.get("damage", []) if STRUCTURAL_RE.search(d.lower())]
                     if not result.get("cosmetic_only", True) and structural:
-                        return {"status": "vetoed:AI says not cosmetic: " + ", ".join(structural), "ai": result}
+                        return veto({"status": "vetoed:AI says not cosmetic: " + ", ".join(structural), "ai": result})
                     if not result.get("cosmetic_only", True):
                         notes.append("AI unsure if damage is only cosmetic, check in person")
                     if result.get("matches_title") is False:
-                        return {"status": "vetoed:AI says photos don't match title", "ai": result}
+                        return veto({"status": "vetoed:AI says photos don't match title", "ai": result})
                 if not deal.ok:
-                    return {"status": "skipped:" + deal.why_not, "ai": result}
+                    return veto({"status": "skipped:" + deal.why_not, "ai": result})
 
         rdw_txt = None
         if item.type == "scooter" and ex.get("plate"):
@@ -152,6 +228,22 @@ class Bot:
 
         self.send_alert(listing, item, ex, val, deal, notes, result, rdw_txt, price_drop)
         return {"status": "alerted", "ai": result}
+
+    def send_fast_ping(self, listing, item, deal, price_drop: bool = False) -> bool:
+        """Price, value, profit and link, sent before the slow AI check."""
+        try:
+            self.tg.send(
+                f"⚡ <b>Possible deal</b>{' 📉' if price_drop else ''}: {esc(listing.title)}\n"
+                f"€{deal.price:.0f} → value ≈ €{deal.market_value:.0f} · profit ≈ <b>€{deal.profit:.0f}</b>"
+                f" · max €{deal.max_pay:.0f}\n"
+                f"{esc(listing.city)}"
+                + (f" · {listing.distance_m / 1000:.1f} km" if listing.distance_m else "")
+                + "\n<i>Checking photos with AI, full alert follows…</i>",
+                buttons=[("Open listing", listing.url)] if listing.url else None)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("Fast ping failed: %s", e)
+            return False
 
     def rdw_check(self, plate: str, item) -> str:
         try:
@@ -169,9 +261,10 @@ class Bot:
                 f"{speed} km/h, insured: {row.get('wam_verzekerd', '?')}{flag}")
 
     def send_alert(self, listing, item, ex, val, deal, notes, result, rdw_txt, price_drop):
-        tier = pricing.deal_tier(deal, val, notes, result, bool(ex.get("dealer")))
-        draft = offer.draft(listing, item, ex, self.cfg)
-        draft_en = offer.draft_en(listing, item, ex, self.cfg)
+        slow = self.is_slow(item)
+        tier = pricing.deal_tier(deal, val, notes, result, bool(ex.get("dealer")), slow=slow)
+        draft = offer.draft(listing, item, ex, self.cfg, tier, deal.max_pay)
+        draft_en = offer.draft_en(listing, item, ex, self.cfg, tier, deal.max_pay)
         desc_en = (result or {}).get("description_en") or None
         if not desc_en and self.ai_ok and listing.description:
             desc_en = ai.translate(listing.description, self.cfg)
@@ -185,9 +278,20 @@ class Bot:
             (f"Price: <b>bieden vanaf €{listing.price:.0f}</b> (assuming you pay ≈ €{deal.price:.0f})"
              if listing.price_type == "MIN_BID" else f"Price: <b>€{deal.price:.0f}</b>")
             + f"  →  value ≈ €{deal.market_value:.0f}",
-            f"Repair budget: €{deal.repair:.0f}  ·  profit ≈ <b>€{deal.profit:.0f}</b> ({deal.ratio:.0%} of value)",
+            f"Repair budget: €{deal.repair:.0f}"
+            + (f"  ·  costs €{deal.costs:.0f}" if deal.costs else "")
+            + f"  ·  net profit ≈ <b>€{deal.profit:.0f}</b> ({deal.ratio:.0%} of value)",
+            f"🛑 Walk-away price: <b>€{deal.max_pay:.0f}</b>  ·  relist at ≈ €{pricing.relist_price(deal.market_value, self.cfg)}",
             f"<i>Estimate from {esc(val.basis)}</i>",
         ]
+        liq = self.liquidity(item)
+        if liq["gone"] >= 3 and liq["median_hours"] is not None:
+            hrs = liq["median_hours"]
+            speed = f"{hrs:.0f} h" if hrs < 48 else f"{hrs / 24:.0f} days"
+            lines.append(f"⏱ Similar listings sell in ≈ {speed} (median of {liq['gone']})"
+                         + ("  🐢 slow seller" if slow else ""))
+        if offer.pays_asking(listing, tier, self.cfg):
+            lines.append("⚡ Underpriced: the offer below takes it at asking price, don't haggle")
         if item.type == "scooter":
             bits = [f"year {ex['year']}" if ex.get("year") else "year ?",
                     f"{ex['km']:,} km".replace(",", ".") if ex.get("km") is not None else "km ?"]
@@ -227,7 +331,8 @@ class Bot:
             self.tg.pin(msg)
         self.db.set_deal(item.name, listing.id, {
             "tier": tier, "profit": round(deal.profit), "value": round(deal.market_value),
-            "pay": round(deal.price), "ratio": round(deal.ratio, 2)})
+            "pay": round(deal.price), "ratio": round(deal.ratio, 2),
+            "max_pay": round(deal.max_pay), "costs": round(deal.costs)})
         log.info("ALERT [%s] %s €%.0f profit≈€%.0f", tier.upper(), listing.title, deal.price, deal.profit)
 
     def current_deals(self, limit: int = 15, only_items: set[str] | None = None):
@@ -448,7 +553,11 @@ class Bot:
         pages = self.cfg["polling"].get("pages_per_poll", 3)
         sent = 0
         self.new_this_round = 0
-        for it in self.active_items():
+        n = int(self.db.get_state("round_no", "0") or 0) + 1
+        self.db.set_state("round_no", str(n))
+        due = self.items_due(n)
+        skipped = len(self.active_items()) - len(due)
+        for it in due:
             started = now()
             sent += self.scan_item(it, pages, alerts=True)
             if self.last_scan_ok and getattr(self.client, "last_complete", True):
@@ -456,7 +565,18 @@ class Bot:
                 radius = it.radius_km or self.cfg["location"]["radius_km"]
                 self.db.mark_gone(it.name, started, max_distance_m=int(radius * 1000))
         self.db.set_state("last_round", now())
-        log.info("Round done: %d new listing(s) nearby, %d alert(s)", self.new_this_round, sent)
+        log.info("Round %d done: %d item(s) scanned, %d cold item(s) skipped, %d new listing(s) nearby, "
+                 "%d alert(s)", n, len(due), skipped, self.new_this_round, sent)
+
+    def items_due(self, round_no: int) -> list:
+        """Hot items every round; cold items every `cold_every` rounds, spread over the rounds
+        (by a hash of the name) so each round costs about the same number of requests."""
+        every = max(1, int(self.cfg["polling"].get("cold_every", 1)))
+        items = self.active_items()
+        if every == 1 or getattr(self, "force_all", False):
+            return items
+        return [i for i in items
+                if self.is_hot(i) or (round_no + zlib.crc32(i.name.encode())) % every == 0]
 
     def due_for_rescan(self) -> bool:
         if any(not self.db.get_state(f"snapshot_done:{i.name}") for i in self.active_items()):
@@ -503,6 +623,82 @@ class Bot:
         out.append("<i>Note: listings that existed before the first snapshot look slower than they are.</i>")
         return "\n".join(out)
 
+    # ------------------------------------------------------------------ flip tracking
+    def flip_command(self, cmd: str, arg: str) -> str:
+        """/bought, /cost, /sold, /profit: your real results, to see what actually pays."""
+        nums = re.findall(r"(?<![\w/])\d+(?:[.,]\d+)?", arg)
+        money = lambda x: float(x.replace(",", "."))  # noqa: E731
+        if cmd == "/bought":
+            m = re.search(r"\b(m\d{6,})\b", arg)
+            if not m or not nums:
+                return "Usage: /bought m2471350016 120   (listing id or link, then what you paid)"
+            row = self.db.find_listing(m.group(1))
+            price = money(nums[-1])
+            est = None
+            if row:
+                deal = json.loads(row["deal"]) if row["deal"] else {}
+                est = deal.get("value")
+                if est is None:
+                    it = self.find_item(row["item"])
+                    if it:
+                        lst = self._row_listing(row, images=False)
+                        val = pricing.value_listing(self.db, it, self._analyse(lst, it), self.cfg)
+                        est = round(val.market_value) if val else None
+            fid = self.db.add_flip(listing_id=m.group(1), item=row["item"] if row else None,
+                                   title=row["title"] if row else None, url=row["url"] if row else None,
+                                   bought_price=price, est_value=est)
+            return (f"✅ Flip #{fid}: bought {esc(row['title'] if row else m.group(1))} for €{price:.0f}"
+                    + (f", bot's value ≈ €{est:.0f}" if est else "")
+                    + f"\nAdd costs with /cost {fid} 25 fuel, log the sale with /sold {fid} 250")
+        if cmd in ("/cost", "/sold"):
+            if len(nums) < 2:
+                return f"Usage: {cmd} FLIP# amount" + (" [note]" if cmd == "/cost" else "")
+            fid, amount = int(nums[0]), money(nums[1])
+            f = self.db.get_flip(fid)
+            if not f:
+                return f"No flip #{fid}. /profit lists them."
+            if cmd == "/cost":
+                note = re.sub(r"^\s*\d+\s+\d+(?:[.,]\d+)?\s*", "", arg)
+                self.db.add_flip_cost(fid, amount, note)
+                return f"Added €{amount:.0f} costs to flip #{fid}"
+            self.db.sell_flip(fid, amount)
+            f = self.db.get_flip(fid)
+            profit = f["sold_price"] - f["bought_price"] - (f["extra_costs"] or 0)
+            return f"💰 Flip #{fid} sold for €{amount:.0f}: profit <b>€{profit:.0f}</b>"
+        return self.profit_text()
+
+    def profit_text(self) -> str:
+        flips = self.db.flips()
+        if not flips:
+            return "No flips logged yet. After buying something: /bought ID-or-link price"
+        out, sold, open_ = ["<b>Your flips</b>"], [], []
+        for f in flips:
+            cost = f["bought_price"] + (f["extra_costs"] or 0)
+            name = esc((f["title"] or f["listing_id"] or "?")[:40])
+            if f["sold_price"] is None:
+                open_.append(f)
+                days = (datetime.now() - datetime.fromisoformat(f["bought_at"])).days
+                out.append(f"#{f['id']} ⏳ {name}: in €{cost:.0f}, holding {days} d"
+                           + (f", est. €{f['est_value']:.0f}" if f["est_value"] else ""))
+            else:
+                sold.append(f)
+                p = f["sold_price"] - cost
+                days = (datetime.fromisoformat(f["sold_at"]) - datetime.fromisoformat(f["bought_at"])).days
+                out.append(f"#{f['id']} ✅ {name}: €{cost:.0f} → €{f['sold_price']:.0f} = <b>€{p:+.0f}</b> in {days} d")
+        if sold:
+            invested = sum(f["bought_price"] + (f["extra_costs"] or 0) for f in sold)
+            profit = sum(f["sold_price"] for f in sold) - invested
+            out += ["", f"Sold {len(sold)}: profit <b>€{profit:.0f}</b>, ROI {profit / invested:.0%}"
+                    if invested else f"Sold {len(sold)}"]
+            est = [f["sold_price"] / f["est_value"] for f in sold if f["est_value"]]
+            if est:
+                out.append(f"Sale price vs bot's estimate: {mean(est):.0%} on average"
+                           + ("  (estimates too high: lower pricing.asking_to_sold)" if mean(est) < 0.93 else "")
+                           + ("  (estimates too low: you can bid higher)" if mean(est) > 1.07 else ""))
+        if open_:
+            out.append(f"Open: {len(open_)}, €{sum(f['bought_price'] + (f['extra_costs'] or 0) for f in open_):.0f} tied up")
+        return "\n".join(out)
+
     def handle_command(self, text: str) -> str:
         parts = text.strip().split(maxsplit=1)
         cmd = parts[0].split("@")[0].lower()
@@ -516,7 +712,13 @@ class Bot:
                     "/pause name, /resume name\n"
                     "/scan – run a round now\n"
                     "/status – bot status\n"
-                    "/rdw PLATE – RDW lookup")
+                    "/rdw PLATE – RDW lookup\n"
+                    "\n<b>Your flips</b>\n"
+                    "/bought ID|link price – log a purchase\n"
+                    "/cost FLIP# amount [note] – add repair/fuel/transfer costs\n"
+                    "/sold FLIP# price – log the sale\n"
+                    "/profit – real profit, ROI and how good the estimates were\n"
+                    "/hot – which items are polled every round")
         if cmd == "/list":
             paused = self.db.paused()
             lines = []
@@ -542,6 +744,14 @@ class Bot:
         if cmd == "/scan":
             self.force_scan = True
             return "Scanning now…"
+        if cmd in ("/bought", "/cost", "/sold", "/profit"):
+            return self.flip_command(cmd, arg)
+        if cmd == "/hot":
+            hot = [i.name for i in self.active_items() if self.is_hot(i)]
+            cold = [i.name for i in self.active_items() if i.name not in hot]
+            every = self.cfg["polling"].get("cold_every", 1)
+            return (f"🔥 <b>Every round</b> ({len(hot)}): " + esc(", ".join(hot) or "–")
+                    + f"\n🧊 <b>Every {every} rounds</b> ({len(cold)}): " + esc(", ".join(cold) or "–"))
         if cmd == "/status":
             return (f"Items active: {len(self.active_items())}/{len(self.items)}\n"
                     f"Last round: {self.db.get_state('last_round', 'never')}\n"
@@ -570,7 +780,7 @@ class Bot:
                 self.tg.send(self.handle_command(text))
 
     # ------------------------------------------------------------------ re-analysis
-    RULES_VERSION = 9  # bump when extraction/rules change, so stored listings get re-checked
+    RULES_VERSION = 10  # bump when extraction/rules change, so stored listings get re-checked
 
     def reanalyse(self):
         """Re-run extraction and rules on stored listings (no downloading), then recompute prices."""
@@ -631,10 +841,11 @@ class Bot:
             try:
                 if self.due_for_rescan():
                     self.daily_rescan()
+                self.force_all = getattr(self, "force_scan", False)  # /scan checks every item
                 self.poll_round()
             except Exception:  # noqa: BLE001
                 log.exception("Round failed")
-            interval = self.cfg["polling"].get("interval_minutes", 4) * 60
+            interval = self.interval_minutes() * 60
             wait_until = time.monotonic() + interval * random.uniform(0.8, 1.25)
             self.force_scan = False
             while time.monotonic() < wait_until and not self.force_scan:

@@ -36,6 +36,8 @@ class Item:
     min_profit: float | None = None
     enabled: bool = True
     specs: dict = field(default_factory=dict)
+    priority: str | None = None     # high = poll every round, low = poll every `cold_every` rounds,
+                                    # unset = decided automatically from alerts and sell speed
 
     @classmethod
     def from_dict(cls, d: dict) -> "Item":

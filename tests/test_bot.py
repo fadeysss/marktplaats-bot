@@ -42,6 +42,7 @@ def cfg(tmp_path):
     c["telegram_token"] = ""
     c["ai"]["enabled"] = False
     c["polling"]["cold_every"] = 1  # scan every item every round unless a test says otherwise
+    c["export"]["enabled"] = False  # no eBay calls unless a test sets a fake client
     return c
 
 
@@ -783,3 +784,104 @@ def test_stale_listings_left_out_of_stats(cfg, monkeypatch):
     assert bot.db.clean_prices("Sym Fiddle", stale_days=30) == []
     bot.db.conn.execute("UPDATE listings SET gone_at='2020-02-01' WHERE id='mk1'")  # sold ones stay
     assert len(bot.db.clean_prices("Sym Fiddle", stale_days=30)) == 1
+
+
+# ---------------- eBay as a second market (bot/ebay.py) ----------------
+from bot import ebay  # noqa: E402
+
+
+class FakeEbay:
+    configured = True
+    marketplace = "EBAY_DE"
+
+    def __init__(self, comps):
+        self.comps, self.calls = comps, []
+
+    def search(self, query, min_price=0, max_price=0, limit=200):
+        self.calls.append(query)
+        return self.comps
+
+
+def ebay_comps(n=12, price=450):
+    return [ebay.Comparable(f"Sony PlayStation 5 Konsole Disc {i}", price + (i % 3) * 10, 6.0, f"https://ebay.de/itm/{i}")
+            for i in range(n)]
+
+
+def test_ebay_parse_and_filters(cfg):
+    c = ebay.parse_summary({"title": "PS5 Konsole", "price": {"value": "420.00", "currency": "EUR"},
+                            "shippingOptions": [{"shippingCost": {"value": "6.99", "currency": "EUR"}}],
+                            "itemWebUrl": "https://ebay.de/itm/1"})
+    assert c.total == pytest.approx(426.99)
+    assert ebay.parse_summary({"title": "x", "price": {"value": "5", "currency": "GBP"}}) is None
+    assert ebay.title_ok("Sony PS5 Konsole mit Controller", PS5)
+    assert not ebay.title_ok("PS5 Konsole defekt", PS5)          # German junk word
+    assert not ebay.title_ok("PS5 Leerkarton OVP", PS5)
+    assert not ebay.title_ok("PS5 Pro 2TB", PS5)                 # item's own exclude
+    assert not ebay.title_ok("Xbox Series X", PS5)               # no match word
+    s = ebay.summarize(ebay_comps(12) + [ebay.Comparable("PS5 defekt", 90, 5)], PS5, cfg)
+    assert s["n"] == 12 and 455 <= s["median"] <= 467
+    assert ebay.summarize(ebay_comps(3), PS5, cfg) is None       # too few listings
+
+
+def test_ebay_net_sale(cfg):
+    sale = ebay.net_sale(400, cfg)
+    assert sale["sold"] == 340                                   # 400 x 0.85
+    assert sale["fee"] == pytest.approx(340 * 0.13 + 0.35, abs=0.01)
+    assert sale["net"] == pytest.approx(340 - sale["fee"] - 15, abs=0.01)
+
+
+def test_ebay_enabled_for(cfg):
+    cfg["export"]["enabled"] = True
+    assert ebay.enabled_for(PS5, cfg) and not ebay.enabled_for(FIDDLE, cfg)
+    off = Item.from_dict({**{"name": "X", "type": "electronics", "query": "x", "match": ["x"]}, "export": False})
+    assert not ebay.enabled_for(off, cfg)
+    cfg["export"]["enabled"] = False
+    assert not ebay.enabled_for(PS5, cfg)
+
+
+def ps5_market(n=12):
+    return [raw(f"p{i}", "PS5 disc edition", 280 + (i % 5) * 15, "werkt perfect, met controller")
+            for i in range(n)]
+
+
+def test_export_alert_when_ebay_pays_more(cfg, monkeypatch):
+    cfg["export"]["enabled"] = True
+    monkeypatch.setattr("bot.watcher.load_watchlist", lambda: [PS5])
+    monkeypatch.setattr("bot.watcher.load_seed_prices", lambda: {})
+    data = {"ps5": ps5_market()}
+    tg, fe = CaptureTG(), FakeEbay(ebay_comps())
+    bot = Bot(cfg, client=FakeClient(data), tg=tg, ebay_client=fe)
+    bot.poll_round()                                             # snapshot + eBay refresh
+    row = bot.db.get_export("PS5")
+    assert row is not None and row["n"] == 12 and fe.calls == ["ps5"]
+    gaps = bot.handle_command("/gaps")
+    assert "PS5" in gaps and "eBay nets" in gaps and "🟢" in gaps
+
+    data["ps5"] = [raw("cheap1", "PS5 disc edition", 210, "werkt perfect, met controller")]
+    bot.poll_round()
+    assert fe.calls == ["ps5"]                                   # fresh data: no second eBay call
+    alert = [t for t in tg.sent if "cheap" in t or "PS5" in t][-1]
+    assert "Sell on eBay.de" in alert and "EXPORT" in alert and "Marktplaats resale would make" in alert
+
+
+def test_marktplaats_kept_when_ebay_not_better(cfg, monkeypatch):
+    cfg["export"]["enabled"] = True
+    monkeypatch.setattr("bot.watcher.load_watchlist", lambda: [PS5])
+    monkeypatch.setattr("bot.watcher.load_seed_prices", lambda: {})
+    data = {"ps5": ps5_market()}
+    tg = CaptureTG()
+    bot = Bot(cfg, client=FakeClient(data), tg=tg, ebay_client=FakeEbay(ebay_comps(price=300)))
+    bot.poll_round()
+    data["ps5"] = [raw("cheap2", "PS5 disc edition", 210, "werkt perfect, met controller")]
+    bot.poll_round()
+    assert tg.sent and "Sell on eBay" not in tg.sent[-1] and "relist at" in tg.sent[-1]
+
+
+def test_no_ebay_keys_means_off(cfg, monkeypatch):
+    cfg["export"]["enabled"] = True
+    monkeypatch.delenv("EBAY_CLIENT_ID", raising=False)
+    monkeypatch.delenv("EBAY_CLIENT_SECRET", raising=False)
+    monkeypatch.setattr("bot.watcher.load_watchlist", lambda: [PS5])
+    bot = Bot(cfg, client=FakeClient({}), tg=CaptureTG())
+    assert bot.refresh_export_prices() == 0
+    assert "no eBay data yet" in bot.gaps_text()

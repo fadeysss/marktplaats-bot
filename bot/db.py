@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS flips (
     sold_at TEXT,
     notes TEXT
 );
+
+-- what the same item sells for on eBay (bot/ebay.py): asking total = item price + buyer's shipping
+CREATE TABLE IF NOT EXISTS export_prices (
+    item TEXT PRIMARY KEY,
+    marketplace TEXT,
+    median REAL,
+    n INTEGER,
+    low REAL,
+    high REAL,
+    sample TEXT,
+    fetched_at TEXT
+);
 """
 
 
@@ -398,6 +410,19 @@ class DB:
             "AND distance_m IS NOT NULL AND distance_m <= ?",
             (item, start.isoformat(), max_distance_m)).fetchall()
         return sum(1 for r in rows if _is_fresh(r)) / span
+
+    # ---------- export market (eBay) ----------
+    def save_export(self, item: str, marketplace: str, stats: dict | None):
+        stats = stats or {}
+        self.conn.execute(
+            "INSERT OR REPLACE INTO export_prices (item, marketplace, median, n, low, high, sample, fetched_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (item, marketplace, stats.get("median"), stats.get("n", 0), stats.get("low"), stats.get("high"),
+             stats.get("sample"), now()))
+        self.conn.commit()
+
+    def get_export(self, item: str):
+        return self.conn.execute("SELECT * FROM export_prices WHERE item=?", (item,)).fetchone()
 
     def paused(self) -> set[str]:
         return set(self.get_state("paused", []))

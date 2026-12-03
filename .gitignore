@@ -3,4 +3,3 @@
 *.db-journal
 logs/
 __pycache__/
-.venv/

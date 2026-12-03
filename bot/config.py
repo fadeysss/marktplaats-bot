@@ -38,6 +38,8 @@ class Item:
     specs: dict = field(default_factory=dict)
     priority: str | None = None     # high = poll every round, low = poll every `cold_every` rounds,
                                     # unset = decided automatically from alerts and sell speed
+    export: bool | None = None      # also price it on eBay (bot/ebay.py); unset = by type (export.types)
+    export_query: str | None = None # search words for eBay if `query` doesn't work there
 
     @classmethod
     def from_dict(cls, d: dict) -> "Item":

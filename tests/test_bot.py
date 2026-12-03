@@ -41,6 +41,7 @@ def cfg(tmp_path):
     c["dry_run"] = True
     c["telegram_token"] = ""
     c["ai"]["enabled"] = False
+    c["polling"]["cold_every"] = 1  # scan every item every round unless a test says otherwise
     return c
 
 
@@ -219,7 +220,9 @@ def test_snapshot_then_alert(cfg, monkeypatch):
                               "bouwjaar 2018, kappen kapot door valschade, rijdt goed, km stand 9.000")]
     bot.poll_round()
     assert len(tg.sent) == 1, tg.sent
-    assert "profit" in tg.sent[0] and "€270" in tg.sent[0]  # offer = 90% of 300
+    # GREAT deal: the draft takes it at the asking price instead of haggling (offer.full_price_tiers)
+    assert "profit" in tg.sent[0] and "vraagprijs (€300)" in tg.sent[0]
+    assert "Walk-away price" in tg.sent[0]
     assert bot.db.get_status("Sym Fiddle", "deal1") == "alerted"
 
     # same listing again -> no second alert
@@ -270,6 +273,7 @@ def test_profit_percentage(cfg):
     from bot.pricing import Valuation, evaluate_deal
     item = Item.from_dict({"name": "PS5", "type": "electronics", "query": "x"})
     lst = parse_listing(raw("q", "PS5", 400))
+    cfg["costs"] = {}  # this test is about the percentage rule only
     # value 480 -> profit 80, needs max(30, 20% of 400 = 80) -> just ok
     assert evaluate_deal(lst, item, {}, Valuation(545, 480, "t"), cfg).ok
     bad = evaluate_deal(lst, item, {}, Valuation(545, 475, "t"), cfg)  # profit 75 < 80
@@ -502,7 +506,7 @@ def test_alert_has_english_and_tier(cfg, monkeypatch):
     data["sym fiddle"] = [raw("g1", "Sym Fiddle 2 2018", 300, "bouwjaar 2018, rijdt goed, km stand 9.000")]
     bot.poll_round()
     msg = tg.sent[-1]
-    assert "GREAT DEAL" in msg and "Would you accept €270?" in msg
+    assert "GREAT DEAL" in msg and "take it for the asking price (€300)" in msg
     assert getattr(tg, "pinned", [])
     assert "GREAT" not in bot.handle_command("/top") and "profit" in bot.handle_command("/top")
 
@@ -647,3 +651,135 @@ def test_friend_case_cosmetic_damage_alerts(cfg, monkeypatch):
     bot.poll_round()
     assert bot.db.get_status("Sym Fiddle", "fr") == "alerted"
     assert "Damaged" in tg.sent[-1] and "Repair budget: €150" in tg.sent[-1]
+
+
+# ---------------- improvements (Dec 2026) ----------------
+def test_ultrawide_1080_is_not_1440():
+    # the LG 34WK850 alert that was valued as a 3440x1440 screen
+    assert extract_monitor_specs("LG 34WK850-W 34 inch ultrawide 2560x1080 75hz")["resolution"] == "uw1080"
+    assert extract_monitor_specs("Samsung 29 inch ultra wide full hd")["resolution"] == "uw1080"
+    assert extract_monitor_specs("34 inch ultrawide 3440x1440 144hz")["resolution"] == "uw1440"
+    assert extract_monitor_specs("34 inch ultrawide curved")["resolution"] == "uw1440"
+
+
+def test_costs_and_walk_away_price(cfg):
+    from bot.pricing import Valuation, evaluate_deal
+    cfg["costs"] = {"travel_per_km": 0.25, "fixed": {"scooter": 13}, "sell_fee_pct": 0}
+    lst = parse_listing(raw("c1", "Sym Fiddle 2", 400))  # 3.2 km away -> 6.4 km round trip
+    d = evaluate_deal(lst, FIDDLE, {}, Valuation(900, 800, "t"), cfg)
+    assert d.costs == pytest.approx(6.4 * 0.25 + 13)
+    assert d.profit == pytest.approx(800 - 400 - 30 - d.costs)
+    # paying exactly the walk-away price leaves exactly the required profit
+    at_max = parse_listing(raw("c2", "Sym Fiddle 2", d.max_pay))
+    d2 = evaluate_deal(at_max, FIDDLE, {}, Valuation(900, 800, "t"), cfg)
+    assert d2.profit == pytest.approx(d2.min_profit, abs=0.02)
+    over = parse_listing(raw("c3", "Sym Fiddle 2", d.max_pay + 5))
+    assert not evaluate_deal(over, FIDDLE, {}, Valuation(900, 800, "t"), cfg).ok
+
+
+def test_haggle_offer_never_above_walk_away(cfg):
+    from bot import offer
+    cfg["offer"]["full_price_tiers"] = []
+    lst = parse_listing(raw("o1", "PS5", 400))
+    item = Item.from_dict({"name": "PS5", "type": "electronics", "query": "x"})
+    assert "€360" in offer.draft(lst, item, {}, cfg, "good", max_pay=1000)  # normal 90 % offer
+    assert "€330" in offer.draft(lst, item, {}, cfg, "good", max_pay=335)   # capped at walk-away
+    cfg["offer"]["full_price_tiers"] = ["great"]
+    assert "vraagprijs (€400)" in offer.draft(lst, item, {}, cfg, "great", max_pay=335)
+
+
+def test_fast_ping_then_veto_followup(cfg, monkeypatch):
+    monkeypatch.setattr("bot.watcher.load_watchlist", lambda: [FIDDLE])
+    monkeypatch.setattr("bot.watcher.load_seed_prices", lambda: {})
+    monkeypatch.setattr("bot.watcher.ai.check_listing", lambda *a, **k: {
+        "condition": 2, "cosmetic_only": False, "damage": ["bent fork"], "red_flags": [],
+        "matches_title": True, "km_seen": 0, "plate_seen": "", "summary": "", "description_en": ""})
+    cfg["ai"]["enabled"] = True
+    data = {"sym fiddle": market()}
+    tg = CaptureTG()
+    bot = Bot(cfg, client=FakeClient(data), tg=tg)
+    bot.ai_ok = True
+    bot.poll_round()
+    data["sym fiddle"] = [raw("fp", "Sym Fiddle 2 2018", 300, "bouwjaar 2018, rijdt goed, km stand 9.000")]
+    bot.poll_round()
+    assert tg.sent[0].startswith("⚡") and "€300" in tg.sent[0]
+    assert "Skip" in tg.sent[1] and "bent fork" in tg.sent[1]
+    assert bot.db.get_status("Sym Fiddle", "fp").startswith("vetoed")
+
+
+def test_ai_bad_json_retries_text_only(cfg, monkeypatch):
+    from bot import ai
+
+    class R:
+        status_code = 200
+        text = ""
+
+        def __init__(self, content):
+            self.content = content
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": self.content}}
+
+    calls = []
+
+    def post(url, json=None, timeout=None):
+        calls.append(bool(json["messages"][0].get("images")))
+        return R('{"summary": "aaaa' if len(calls) == 1 else '{"condition": 4}')
+
+    monkeypatch.setattr(ai, "_fetch_images", lambda urls, limit: ["aW1n"])
+    monkeypatch.setattr(ai.httpx, "post", post)
+    res = ai.check_listing(parse_listing(raw("j", "PS5", 300)), "electronics", cfg)
+    assert res == {"condition": 4, "images_used": 0}
+    assert calls == [True, False]
+
+
+def test_flip_tracking(cfg, monkeypatch):
+    monkeypatch.setattr("bot.watcher.load_watchlist", lambda: [FIDDLE])
+    monkeypatch.setattr("bot.watcher.load_seed_prices", lambda: {})
+    data = {"sym fiddle": market() + [raw("m2471350016", "Sym Fiddle 2 2018", 500, "rijdt goed")]}
+    bot = Bot(cfg, client=FakeClient(data), tg=CaptureTG())
+    bot.poll_round()
+    r = bot.handle_command("/bought https://www.marktplaats.nl/v/x/m2471350016-sym-fiddle-2-euro-5 450")
+    assert "Flip #1" in r and "€450" in r
+    assert "Added €20" in bot.handle_command("/cost 1 20 fuel")
+    assert "profit <b>€230</b>" in bot.handle_command("/sold 1 700")
+    txt = bot.handle_command("/profit")
+    assert "ROI 49%" in txt and "Sale price vs bot's estimate" in txt
+    assert "No flip #9" in bot.handle_command("/sold 9 100")
+
+
+def test_cold_items_polled_less_often(cfg, monkeypatch):
+    hot = Item.from_dict({"name": "Hot", "type": "electronics", "query": "a", "priority": "high"})
+    cold = Item.from_dict({"name": "Cold", "type": "electronics", "query": "b", "priority": "low"})
+    monkeypatch.setattr("bot.watcher.load_watchlist", lambda: [hot, cold])
+    cfg["polling"]["cold_every"] = 3
+    bot = Bot(cfg, client=FakeClient({}), tg=CaptureTG())
+    rounds = [[i.name for i in bot.items_due(n)] for n in range(1, 7)]
+    assert all("Hot" in r for r in rounds)
+    assert sum("Cold" in r for r in rounds) == 2
+    bot.force_all = True
+    assert len(bot.items_due(1)) == 2
+
+
+def test_quiet_hours_interval(cfg):
+    bot = Bot(cfg, client=FakeClient({}), tg=CaptureTG())
+    cfg["polling"].update(quiet_hours=[0, 24], quiet_interval_minutes=15, interval_minutes=4)
+    assert bot.interval_minutes() == 15
+    cfg["polling"]["quiet_hours"] = None
+    assert bot.interval_minutes() == 4
+
+
+def test_stale_listings_left_out_of_stats(cfg, monkeypatch):
+    monkeypatch.setattr("bot.watcher.load_watchlist", lambda: [FIDDLE])
+    monkeypatch.setattr("bot.watcher.load_seed_prices", lambda: {})
+    bot = Bot(cfg, client=FakeClient({"sym fiddle": market()}), tg=CaptureTG())
+    bot.poll_round()
+    assert len(bot.db.clean_prices("Sym Fiddle")) == 12
+    # every test listing was posted 2026-11-30; pretend they're far older than stale_days
+    bot.db.conn.execute("UPDATE listings SET posted_at='2020-01-01'")
+    assert bot.db.clean_prices("Sym Fiddle", stale_days=30) == []
+    bot.db.conn.execute("UPDATE listings SET gone_at='2020-02-01' WHERE id='mk1'")  # sold ones stay
+    assert len(bot.db.clean_prices("Sym Fiddle", stale_days=30)) == 1

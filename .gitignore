@@ -3,3 +3,8 @@
 *.db-journal
 logs/
 __pycache__/
+.venv/
+_backup_*/
+probe.json
+*.log
+.pytest_cache/

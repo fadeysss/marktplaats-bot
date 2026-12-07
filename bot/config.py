@@ -56,6 +56,11 @@ def load_config() -> dict:
     cfg = _load_yaml("config.yaml", {})
     cfg["telegram_token"] = os.getenv("TELEGRAM_TOKEN", "").strip()
     cfg["telegram_chat_id"] = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    # personal values live in .env (never committed), so config.yaml can be shared as-is
+    if os.getenv("POSTCODE", "").strip():
+        cfg.setdefault("location", {})["postcode"] = os.getenv("POSTCODE").strip()
+    if os.getenv("YOUR_NAME", "").strip():
+        cfg.setdefault("offer", {})["your_name"] = os.getenv("YOUR_NAME").strip()
     return cfg
 
 

@@ -1,6 +1,6 @@
 # ---- Where and how often ----
 location:
-  postcode: "1012AB"      # centre of the search radius
+  postcode: "1012AB"      # centre of the search radius (set POSTCODE in .env to override)
   radius_km: 18
 
 polling:
@@ -91,7 +91,7 @@ ai:
 
 # ---- Offer message ----
 offer:
-  your_name: "Jan"
+  your_name: "Jan"        # set YOUR_NAME in .env to override
   offer_ratio: 0.90        # offer this fraction of the asking price
   round_to: 10             # round offer down to nearest N euro
   # on these tiers the draft offers the full asking price: haggling over a clearly underpriced
